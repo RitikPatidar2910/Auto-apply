@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Naukri Auto-Apply Agent | Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="logo-group">
+        <div class="logo-icon">🚀</div>
+        <div>
+          <h1>Naukri Auto-Apply Agent</h1>
+          <p class="subtitle">Autonomous Job Application & Stealth Search Automation</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <div id="agent-status-badge" class="status-badge status-idle">
+          <span class="status-dot"></span>
+          <span class="status-text">Agent Idle</span>
+        </div>
+        <button id="btn-login-session" class="btn btn-outline">
+          🔑 Launch Login Window
+        </button>
+        <button id="btn-reset-locks" class="btn btn-outline" title="Clear any browser profile locks">
+          🧹 Reset Locks
+        </button>
+        <button id="btn-toggle-agent" class="btn btn-primary">
+          ▶️ Start Auto-Apply
+        </button>
+      </div>
+    </header>
+
+    <!-- Stat Metric Cards -->
+    <section class="metrics-grid">
+      <div class="metric-card">
+        <div class="metric-icon blue">📊</div>
+        <div class="metric-data">
+          <span class="metric-value" id="stat-total">0</span>
+          <span class="metric-label">Total Processed</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-icon green">✅</div>
+        <div class="metric-data">
+          <span class="metric-value" id="stat-applied">0</span>
+          <span class="metric-label">Total Applied</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-icon purple">🔥</div>
+        <div class="metric-data">
+          <span class="metric-value" id="stat-today">0</span>
+          <span class="metric-label">Applied Today</span>
+        </div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-icon orange">⏭️</div>
+        <div class="metric-data">
+          <span class="metric-value" id="stat-skipped">0</span>
+          <span class="metric-label">Skipped (External/Already)</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Navigation Tabs -->
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="tab-logs">Console & Live Logs</button>
+      <button class="tab-btn" data-tab="tab-config">Preferences & Profile</button>
+      <button class="tab-btn" data-tab="tab-history">Application History</button>
+    </nav>
+
+    <!-- Tab 1: Live Terminal Console -->
+    <div id="tab-logs" class="tab-content active">
+      <div class="console-wrapper">
+        <div class="console-header">
+          <div class="console-title">
+            <span class="terminal-dots"><span></span><span></span><span></span></span>
+            <span>Live Automation Output</span>
+          </div>
+          <button id="btn-clear-logs" class="btn btn-xs">Clear Console</button>
+        </div>
+        <div id="log-terminal" class="console-terminal">
+          <div class="log-line info"><span class="log-time">[System]</span> Welcome to Naukri Auto-Apply Agent. Configure settings and click 'Start Auto-Apply'.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Preferences & Settings Form -->
+    <div id="tab-config" class="tab-content">
+      <form id="config-form" class="config-grid">
+        <!-- Card 0: Resume AI Ingestion -->
+        <div class="form-card full-width">
+          <h3>📄 Resume & AI Question Solver Context</h3>
+          <div class="form-group">
+            <label for="resume_text">Paste Full Resume Text (Used to auto-match jobs & answer screening questions)</label>
+            <textarea id="resume_text" name="resume_text" rows="5" placeholder="Paste your complete resume here (experience, technical skills, projects, summary)..."></textarea>
+          </div>
+          <div class="form-actions">
+            <button type="button" id="btn-parse-resume" class="btn btn-outline">⚡ Auto-Extract Skills & Keywords</button>
+          </div>
+        </div>
+
+        <!-- Card 1: Job Search Preferences -->
+        <div class="form-card">
+          <h3>🎯 Search Preferences</h3>
+          <div class="form-group">
+            <label for="keywords">Target Job Titles / Keywords (Comma separated)</label>
+            <input type="text" id="keywords" name="keywords" placeholder="Software Engineer, Python Developer, Full Stack">
+          </div>
+          <div class="form-group">
+            <label for="locations">Target Locations (Comma separated)</label>
+            <input type="text" id="locations" name="locations" placeholder="Bengaluru, Hyderabad, Remote, Pune">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="min_experience">Min Experience (Years)</label>
+              <input type="number" id="min_experience" name="min_experience" min="0" max="30">
+            </div>
+            <div class="form-group">
+              <label for="max_experience">Max Experience (Years)</label>
+              <input type="number" id="max_experience" name="max_experience" min="0" max="30">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="freshness_days">Job Freshness</label>
+              <select id="freshness_days" name="freshness_days">
+                <option value="1">Last 1 Day</option>
+                <option value="3">Last 3 Days</option>
+                <option value="7">Last 7 Days</option>
+                <option value="15">Last 15 Days</option>
+                <option value="30">Last 30 Days</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="min_salary_lpa">Min Salary (LPA)</label>
+              <input type="number" step="0.5" id="min_salary_lpa" name="min_salary_lpa" placeholder="6.0">
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 2: User Profile Defaults -->
+        <div class="form-card">
+          <h3>👤 Profile & Screening Answers</h3>
+          <div class="form-group">
+            <label for="full_name">Full Name</label>
+            <input type="text" id="full_name" name="full_name">
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="phone">Mobile Phone</label>
+              <input type="text" id="phone" name="phone">
+            </div>
+            <div class="form-group">
+              <label for="notice_period_days">Notice Period (Days)</label>
+              <input type="number" id="notice_period_days" name="notice_period_days" placeholder="30">
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="current_ctc_lpa">Current CTC (LPA)</label>
+              <input type="number" step="0.5" id="current_ctc_lpa" name="current_ctc_lpa" placeholder="10.0">
+            </div>
+            <div class="form-group">
+              <label for="expected_ctc_lpa">Expected CTC (LPA)</label>
+              <input type="number" step="0.5" id="expected_ctc_lpa" name="expected_ctc_lpa" placeholder="15.0">
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="current_location">Current City</label>
+            <input type="text" id="current_location" name="current_location" placeholder="Bengaluru">
+          </div>
+        </div>
+
+        <!-- Card 3: Safety & Rate Limits -->
+        <div class="form-card full-width">
+          <h3>🛡️ Safety & Execution Rules</h3>
+          <div class="form-row">
+            <div class="form-group">
+              <label for="max_applications_per_run">Max Applications Per Run</label>
+              <input type="number" id="max_applications_per_run" name="max_applications_per_run" min="1" max="100">
+            </div>
+            <div class="form-group">
+              <label for="min_delay_seconds">Min Delay Between Apps (sec)</label>
+              <input type="number" step="0.5" id="min_delay_seconds" name="min_delay_seconds">
+            </div>
+            <div class="form-group">
+              <label for="max_delay_seconds">Max Delay Between Apps (sec)</label>
+              <input type="number" step="0.5" id="max_delay_seconds" name="max_delay_seconds">
+            </div>
+          </div>
+          <div class="form-row checkboxes">
+            <label class="checkbox-label">
+              <input type="checkbox" id="skip_external_redirects" name="skip_external_redirects">
+              <span>Skip external company website redirects (Recommended)</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="headless" name="headless">
+              <span>Run browser in Headless Mode (Background)</span>
+            </label>
+          </div>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary btn-lg">💾 Save Settings</button>
+          </div>
+        </div>
+      </form>
+    </div>
+
+    <!-- Tab 3: Application History Table -->
+    <div id="tab-history" class="tab-content">
+      <div class="history-controls">
+        <div class="filter-group">
+          <select id="filter-status">
+            <option value="">All Statuses</option>
+            <option value="APPLIED">Applied</option>
+            <option value="ALREADY_APPLIED">Already Applied</option>
+            <option value="SKIPPED_EXTERNAL">Skipped (External Portal)</option>
+            <option value="SKIPPED_QUESTION">Skipped (Questionnaire)</option>
+            <option value="FAILED">Failed</option>
+          </select>
+          <button id="btn-refresh-history" class="btn btn-outline">🔄 Refresh</button>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th>Date & Time</th>
+              <th>Job Title</th>
+              <th>Company</th>
+              <th>Location</th>
+              <th>Status</th>
+              <th>Notes / Action</th>
+            </tr>
+          </thead>
+          <tbody id="history-tbody">
+            <tr>
+              <td colspan="6" class="text-center">Loading application history...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

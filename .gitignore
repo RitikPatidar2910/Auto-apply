@@ -1,0 +1,24 @@
+# Virtual environment
+venv/
+env/
+ENV/
+
+# Playwright browser user data & cookies
+user_data_dir/
+
+# SQLite Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Secret & persistent config files
+config.json
+
+# Python cache & OS files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.DS_Store
+.vscode/
+.idea/
