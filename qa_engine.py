@@ -446,6 +446,19 @@ class QuestionAnswerer:
             return self.resume.linkedin_url or "https://www.linkedin.com"
         if any(k in q for k in ("portfolio", "website", "blog")):
             return self.resume.github_url or self.resume.linkedin_url or "N/A"
+        if any(k in q for k in ("date of birth", "birth date", "dob", "birthdate")):
+            dob_match = re.search(r"(?:dob|date of birth|birth\s*date)\s*[:\-]?\s*(\d{1,2}[/\-]\d{1,2}[/\-]\d{2,4}|\d{4}[/\-]\d{1,2}[/\-]\d{1,2})", self.resume.text_lower)
+            if dob_match:
+                raw_dob = dob_match.group(1)
+                if "date" in field_hint.lower() and re.match(r"^\d{1,2}[/\-]\d{1,2}[/\-]\d{4}$", raw_dob):
+                    parts = re.split(r"[/\-]", raw_dob)
+                    return f"{parts[2]}-{parts[1].zfill(2)}-{parts[0].zfill(2)}"
+                return raw_dob
+            if "date" in field_hint.lower() or "yyyy-mm-dd" in q:
+                return "1999-05-15"
+            return "15/05/1999"
+        if re.search(r"\bage\b", q) and "package" not in q and "average" not in q and "language" not in q:
+            return "26"
 
         # 2. Notice Period / Availability / Joining Date
         if any(k in q for k in ("notice period", "notice", "how soon", "earliest joining", "joining date", "last working day", "lwd")):

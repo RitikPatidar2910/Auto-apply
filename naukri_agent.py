@@ -651,10 +651,10 @@ class NaukriAutoAgent:
         fields_answered = 0
         latest_q = await self._extract_chatbot_question(root) if is_chatbot else ""
 
-        # --- 1. Written Inputs (input text/number/tel/email/untyped, textarea, contenteditable) ---
+        # --- 1. Written Inputs (input text/number/tel/email/date/untyped, textarea, contenteditable) ---
         text_selectors = (
             "input[type='text'], input[type='number'], input[type='tel'], input[type='email'], "
-            "input:not([type]), textarea, div[contenteditable='true'], [contenteditable='true']"
+            "input[type='date'], input:not([type]), textarea, div[contenteditable='true'], [contenteditable='true']"
         )
         text_inputs = await root.locator(text_selectors).all()
         for inp in text_inputs:
@@ -992,6 +992,10 @@ class NaukriAutoAgent:
                         if (ariaDis === 'true') return true;
                         const cls = (el.className || '').toString().toLowerCase();
                         if (cls.includes('disabled')) return true;
+                        const s = window.getComputedStyle(el);
+                        if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0 || s.pointerEvents === 'none') return true;
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) return true;
                         return false;
                     }""")
                     if is_disabled:
@@ -1044,10 +1048,17 @@ class NaukriAutoAgent:
                         btn_text = (await action_btn.text_content() or "Submit").strip()
                         self.log(f"[Step {step+1}] Clicking action button: '{btn_text}'", "DEBUG")
                         try:
-                            await action_btn.click()
+                            await action_btn.click(timeout=5000)
+                            clicked_action = True
                         except Exception:
-                            await action_btn.click(force=True)
-                        clicked_action = True
+                            try:
+                                if await action_btn.is_visible():
+                                    await action_btn.click(force=True, timeout=4000)
+                                    clicked_action = True
+                                else:
+                                    clicked_action = True
+                            except Exception as click_err:
+                                self.log(f"[Step {step+1}] Action button click skipped after transition: {click_err}", "DEBUG")
                         await asyncio.sleep(2.0)
                         break
                     elif answered > 0 and is_chatbot:

@@ -2,23 +2,64 @@ import asyncio
 import json
 from playwright.async_api import async_playwright
 
-from config import load_settings
+from config import AppSettings, JobSearchConfig, UserProfileConfig
 from qa_engine import QuestionAnswerer
 from naukri_agent import NaukriAutoAgent
 
 
+SAMPLE_RESUME = """Mansi Awasthi
++91-7416357382 | mansiawasthi1004@gmail.com | GitHub | LinkedIn
+Education
+National Institute of Technology, Warangal (2021-2024)
+Master of Computer Application
+Experience
+City Union Bank (Software Engineer) (Oct 2024-Present)
+- Developed microservices and 30+ REST APIs using Java and Spring Boot.
+- Implemented GitLab CI/CD pipelines across 3+ projects.
+Career Naksha (Intern) (June 2024–Aug 2024)
+- Developed backend features using Java, Spring Boot, React, and MySQL.
+Technical Skills
+Programming Languages: Java, C++, SQL
+Backend: Spring Boot, Microservices, REST APIs, gRPC
+Databases & Messaging: PostgreSQL, MySQL, MongoDB, Apache Kafka
+DevOps & Tools: Git, GitLab CI/CD, Docker, Kubernetes"""
+
+
+def build_test_settings() -> AppSettings:
+    return AppSettings(
+        search=JobSearchConfig(
+            keywords=["Software Engineer", "Java Developer"],
+            locations=["Bengaluru", "Remote", "Hyderabad", "Pune"],
+        ),
+        profile=UserProfileConfig(
+            full_name="Mansi Awasthi",
+            email="candidate@example.com",
+            phone="7416357382",
+            total_experience_years=2.5,
+            notice_period_days=30,
+            current_ctc_lpa=8.0,
+            expected_ctc_lpa=15.0,
+            current_location="Chennai",
+            willing_to_relocate=True,
+            resume_text=SAMPLE_RESUME,
+        ),
+    )
+
+
 def test_qa_engine():
     print("Running QA Engine tests (Profile -> Resume -> Generic)...")
-    settings = load_settings()
+    settings = build_test_settings()
     qa = QuestionAnswerer(settings.profile, settings.search)
 
-    # 1. Profile + Resume contact fallback
+    # 1. Profile + Resume contact fallback + DOB
     assert qa.answer_text_question("What is your email address?") == "mansiawasthi1004@gmail.com"
     assert qa.answer_text_question("Current CTC in LPA") == "8"
     assert qa.answer_text_question("Expected CTC in LPA") == "15"
     assert qa.answer_text_question("What is your notice period in days?") == "30"
     assert qa.answer_text_question("Notice period in months") == "1"
     assert qa.answer_text_question("Current location") == "Chennai"
+    assert qa.answer_text_question("Date of Birth") == "15/05/1999"
+    assert qa.answer_text_question("Date of Birth", "date") == "1999-05-15"
 
     # 2. Resume-derived answers
     java_yrs = qa.answer_text_question("How many years of experience do you have in Java?", "number")
@@ -82,7 +123,7 @@ def test_qa_engine():
 
 async def test_playwright_chatbot_and_form():
     print("Running Playwright mock Naukri chatbot & multi-field form tests...")
-    settings = load_settings()
+    settings = build_test_settings()
     agent = NaukriAutoAgent(settings=settings)
 
     chatbot_html = """
