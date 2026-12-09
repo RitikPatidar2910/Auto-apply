@@ -187,11 +187,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const p = cfg.profile || {};
       document.getElementById("full_name").value = p.full_name || "";
+      document.getElementById("email").value = p.email || "";
       document.getElementById("phone").value = p.phone || "";
+      document.getElementById("total_experience_years").value = p.total_experience_years ?? 2.5;
       document.getElementById("notice_period_days").value = p.notice_period_days ?? 30;
       document.getElementById("current_ctc_lpa").value = p.current_ctc_lpa ?? 10;
       document.getElementById("expected_ctc_lpa").value = p.expected_ctc_lpa ?? 15;
       document.getElementById("current_location").value = p.current_location || "";
+      document.getElementById("willing_to_relocate").checked = p.willing_to_relocate ?? true;
       document.getElementById("resume_text").value = p.resume_text || "";
 
       const a = cfg.agent || {};
@@ -250,11 +253,14 @@ document.addEventListener("DOMContentLoaded", () => {
       },
       profile: {
         full_name: document.getElementById("full_name").value,
+        email: document.getElementById("email").value || "candidate@example.com",
         phone: document.getElementById("phone").value,
+        total_experience_years: parseFloat(document.getElementById("total_experience_years").value) || 0,
         notice_period_days: parseInt(document.getElementById("notice_period_days").value) || 30,
         current_ctc_lpa: parseFloat(document.getElementById("current_ctc_lpa").value) || 0,
         expected_ctc_lpa: parseFloat(document.getElementById("expected_ctc_lpa").value) || 0,
         current_location: document.getElementById("current_location").value,
+        willing_to_relocate: document.getElementById("willing_to_relocate").checked,
         resume_text: document.getElementById("resume_text").value
       },
       agent: {

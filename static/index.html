@@ -149,14 +149,24 @@
         <!-- Card 2: User Profile Defaults -->
         <div class="form-card">
           <h3>👤 Profile & Screening Answers</h3>
-          <div class="form-group">
-            <label for="full_name">Full Name</label>
-            <input type="text" id="full_name" name="full_name">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="full_name">Full Name</label>
+              <input type="text" id="full_name" name="full_name">
+            </div>
+            <div class="form-group">
+              <label for="email">Email Address</label>
+              <input type="email" id="email" name="email" placeholder="you@example.com">
+            </div>
           </div>
           <div class="form-row">
             <div class="form-group">
               <label for="phone">Mobile Phone</label>
               <input type="text" id="phone" name="phone">
+            </div>
+            <div class="form-group">
+              <label for="total_experience_years">Total Experience (Years)</label>
+              <input type="number" step="0.5" id="total_experience_years" name="total_experience_years" placeholder="2.5">
             </div>
             <div class="form-group">
               <label for="notice_period_days">Notice Period (Days)</label>
@@ -173,9 +183,17 @@
               <input type="number" step="0.5" id="expected_ctc_lpa" name="expected_ctc_lpa" placeholder="15.0">
             </div>
           </div>
-          <div class="form-group">
-            <label for="current_location">Current City</label>
-            <input type="text" id="current_location" name="current_location" placeholder="Bengaluru">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="current_location">Current City</label>
+              <input type="text" id="current_location" name="current_location" placeholder="Bengaluru">
+            </div>
+            <div class="form-group" style="display:flex;align-items:flex-end;padding-bottom:8px;">
+              <label class="checkbox-label">
+                <input type="checkbox" id="willing_to_relocate" name="willing_to_relocate">
+                <span>Willing to Relocate</span>
+              </label>
+            </div>
           </div>
         </div>
 

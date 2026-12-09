@@ -4,13 +4,15 @@ import time
 import random
 import asyncio
 from pathlib import Path
-from typing import List, Dict, Any, Optional, Callable
-from playwright.async_api import async_playwright, BrowserContext, Page
+from typing import List, Dict, Any, Optional, Callable, Tuple
+from playwright.async_api import async_playwright, BrowserContext, Page, Frame, Locator
 
 from config import AppSettings, load_settings
 from db import is_job_applied, record_application
+from qa_engine import QuestionAnswerer
 
 DATA_DIR = Path(__file__).parent / "user_data_dir"
+
 
 class NaukriAutoAgent:
     def __init__(self, settings: Optional[AppSettings] = None, log_callback: Optional[Callable[[str, str], None]] = None):
@@ -18,6 +20,7 @@ class NaukriAutoAgent:
         self.log_callback = log_callback or self._default_log
         self.is_running = False
         self.should_stop = False
+        self.qa = QuestionAnswerer(self.settings.profile, self.settings.search)
         DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     def log(self, message: str, level: str = "INFO"):
@@ -89,11 +92,9 @@ class NaukriAutoAgent:
             page = await context.new_page()
             await page.goto("https://www.naukri.com/nlogin/login", wait_until="domcontentloaded")
             self.log("Opened Naukri Login page. Please log in with your credentials / OTP in the opened browser window.", "INFO")
-            
-            # Keep browser open until logged in or page closed
+
             while not page.is_closed():
                 try:
-                    # Check if logged in by looking for profile elements
                     is_logged = await page.locator("a[href*='my-naukri']").count() > 0 or \
                                 await page.locator(".nI-gId-header").count() > 0 or \
                                 await page.locator(".user-name").count() > 0
@@ -104,7 +105,7 @@ class NaukriAutoAgent:
                 except Exception:
                     pass
                 await asyncio.sleep(2)
-            
+
             await context.close()
             self.log("Browser context saved successfully. You are ready for auto-applying!", "SUCCESS")
 
@@ -113,10 +114,8 @@ class NaukriAutoAgent:
         try:
             await page.goto("https://www.naukri.com/", wait_until="domcontentloaded", timeout=30000)
             await asyncio.sleep(2)
-            # Check profile icon or login button existence
             login_btn = await page.locator("a:has-text('Login')").count()
             if login_btn > 0:
-                # Double check if user icon is visible
                 user_profile = await page.locator("a[href*='my-naukri'], .nI-gId-header, .nI-gId-drawer").count()
                 return user_profile > 0
             return True
@@ -129,15 +128,13 @@ class NaukriAutoAgent:
         cfg = self.settings.search
         keywords = cfg.keywords if cfg.keywords else ["Software Engineer"]
         locations = cfg.locations if cfg.locations else ["Bengaluru"]
-        
+
         for kw in keywords:
             kw_slug = re.sub(r'[^a-zA-Z0-9]+', '-', kw.strip().lower()).strip('-')
             for loc in locations:
                 loc_slug = re.sub(r'[^a-zA-Z0-9]+', '-', loc.strip().lower()).strip('-')
-                
-                # Base search URL template
                 url = f"https://www.naukri.com/{kw_slug}-jobs-in-{loc_slug}"
-                
+
                 params = []
                 if cfg.min_experience is not None or cfg.max_experience is not None:
                     params.append(f"experience={cfg.max_experience}")
@@ -145,7 +142,7 @@ class NaukriAutoAgent:
                     params.append(f"freshness={cfg.freshness_days}")
                 if cfg.min_salary_lpa:
                     params.append(f"ctcFilter={int(cfg.min_salary_lpa * 100000)}")
-                
+
                 if params:
                     url += "?" + "&".join(params)
                 urls.append(url)
@@ -155,7 +152,8 @@ class NaukriAutoAgent:
         """Main automation execution loop."""
         self.is_running = True
         self.should_stop = False
-        
+        self.qa = QuestionAnswerer(self.settings.profile, self.settings.search)
+
         stats = {
             "total_processed": 0,
             "applied": 0,
@@ -167,7 +165,7 @@ class NaukriAutoAgent:
 
         search_urls = self.build_search_urls()
         self.log(f"Generated {len(search_urls)} search targets based on keywords & locations.", "INFO")
-        
+
         async with async_playwright() as p:
             self.log("Launching Playwright persistent browser session...", "INFO")
             self.cleanup_locks()
@@ -203,14 +201,12 @@ class NaukriAutoAgent:
                     )
                 else:
                     raise launch_err
-            
+
             page = await context.new_page()
-            
-            # Stealth script injection
             await page.add_init_script("""
                 Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
             """)
-            
+
             self.log("Navigating to Naukri to verify logged-in state...", "INFO")
             is_logged_in = await self.check_session(page)
             if not is_logged_in:
@@ -218,16 +214,16 @@ class NaukriAutoAgent:
                 await context.close()
                 self.is_running = False
                 return stats
-            
+
             self.log("Logged-in session verified. Starting application process...", "SUCCESS")
-            
+
             applied_count = 0
             max_apps = self.settings.agent.max_applications_per_run
-            
+
             for search_url in search_urls:
                 if self.should_stop or applied_count >= max_apps:
                     break
-                
+
                 self.log(f"Opening search page: {search_url}", "INFO")
                 try:
                     await page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
@@ -235,82 +231,82 @@ class NaukriAutoAgent:
                 except Exception as e:
                     self.log(f"Failed to load search URL {search_url}: {e}", "WARNING")
                     continue
-                
-                # Parse job cards on page
+
                 job_cards = await page.locator("div.cust-job-tuple, article.jobTuple, div.srp-jobtuple-wrapper").all()
                 self.log(f"Found {len(job_cards)} job listing cards on current page.", "INFO")
-                
+
                 for idx, card in enumerate(job_cards):
                     if self.should_stop or applied_count >= max_apps:
                         break
-                    
+
                     try:
-                        # Extract Job Information
                         title_elem = card.locator("a.title, a.job-title, .title")
                         if await title_elem.count() == 0:
                             continue
-                        
+
                         title = (await title_elem.first.text_content() or "Unknown Title").strip()
                         url = await title_elem.first.get_attribute("href") or ""
-                        
+
                         company_elem = card.locator("a.comp-name, a.company-name, .subTitle")
                         company = (await company_elem.first.text_content() if await company_elem.count() > 0 else "Unknown Company").strip()
-                        
+
                         loc_elem = card.locator("span.locWdth, span.location, .loc")
                         location = (await loc_elem.first.text_content() if await loc_elem.count() > 0 else "India").strip()
-                        
-                        # Extract unique job ID from href or attributes
+
                         job_id_match = re.search(r'(\d{10,14})', url) or re.search(r'job-listings-.*?-(\d+)', url)
                         job_id = job_id_match.group(1) if job_id_match else f"{hash(url)}"
-                        
-                        # Check DB for duplicate
+
                         if is_job_applied(job_id):
                             self.log(f"Skipping already applied job: '{title}' @ {company}", "DEBUG")
                             stats["skipped_applied"] += 1
                             continue
-                        
-                        # Check if card itself indicates "Applied"
-                        card_text = await card.text_content()
+
+                        card_text = await card.text_content() or ""
                         if "Applied" in card_text:
                             self.log(f"Card status indicates already applied: '{title}' @ {company}", "DEBUG")
                             record_application(job_id, title, company, location, url, "ALREADY_APPLIED", "Already applied on site")
                             stats["skipped_applied"] += 1
                             continue
-                        
+
                         stats["total_processed"] += 1
                         self.log(f"[{applied_count + 1}/{max_apps}] Processing job: '{title}' at '{company}' ({location})", "INFO")
-                        
-                        # Process Application
+
                         result_status, notes = await self.process_job_application(context, page, card, url)
-                        
                         record_application(job_id, title, company, location, url, result_status, notes)
-                        
+
                         if result_status == "APPLIED":
                             applied_count += 1
                             stats["applied"] += 1
-                            self.log(f"✅ Successfully applied for '{title}' @ {company}!", "SUCCESS")
+                            self.log(f"✅ Successfully applied for '{title}' @ {company}! ({notes})", "SUCCESS")
+                        elif result_status == "ALREADY_APPLIED":
+                            stats["skipped_applied"] += 1
+                            self.log(f"⏭️ Already applied to '{title}' @ {company}", "INFO")
                         elif result_status == "SKIPPED_EXTERNAL":
                             stats["skipped_external"] += 1
                             self.log(f"⏭️ Skipped external career portal job: '{title}'", "INFO")
                         elif result_status == "SKIPPED_QUESTION":
                             stats["skipped_question"] += 1
-                            self.log(f"⚠️ Skipped job due to unhandled complex questionnaire: '{title}'", "WARNING")
+                            self.log(f"⚠️ Skipped job due to unhandled questionnaire: '{title}' ({notes})", "WARNING")
                         else:
                             stats["failed"] += 1
                             self.log(f"❌ Failed to apply for '{title}': {notes}", "WARNING")
-                        
-                        # Randomized delay between applications for human-like behavior
+
                         delay = random.uniform(self.settings.agent.min_delay_seconds, self.settings.agent.max_delay_seconds)
                         await asyncio.sleep(delay)
 
                     except Exception as err:
                         self.log(f"Error processing job card #{idx+1}: {err}", "ERROR")
                         stats["failed"] += 1
-            
+
             await context.close()
-            
+
         self.is_running = False
-        self.log(f"Auto-apply run completed! Total applied: {stats['applied']}, Skipped: {stats['skipped_applied'] + stats['skipped_external']}, Failed: {stats['failed']}", "SUCCESS")
+        self.log(
+            f"Auto-apply run completed! Total applied: {stats['applied']}, "
+            f"Skipped: {stats['skipped_applied'] + stats['skipped_external'] + stats['skipped_question']}, "
+            f"Failed: {stats['failed']}",
+            "SUCCESS",
+        )
         return stats
 
     async def goto_with_retry(self, page: Page, url: str, retries: int = 3, timeout: int = 35000) -> bool:
@@ -329,311 +325,780 @@ class NaukriAutoAgent:
                 raise e
         return False
 
-    async def process_job_application(self, context: BrowserContext, page: Page, card, job_url: str) -> (str, str):
-        """Attempts to click apply button and handle popup windows, iframes, and dynamic screening forms."""
-        try:
-            if job_url:
-                job_page = await context.new_page()
+    async def _find_primary_apply_button(self, job_page: Page) -> Tuple[Optional[Locator], str]:
+        """Finds the actual visible Apply / Applied / External button on a job detail page."""
+        selectors = [
+            "button#apply-button",
+            "#apply-button",
+            "button.apply-button",
+            "button[class*='apply-button']",
+            "button#company-site-button",
+            "button[class*='company-site']",
+            "button:has-text('Apply on company site')",
+            "a:has-text('Apply on company site')",
+            "button:text-is('Apply')",
+            "button:text-is('Applied')",
+            "button:has-text('Apply')",
+        ]
+        for sel in selectors:
+            loc = job_page.locator(sel)
+            cnt = await loc.count()
+            for i in range(cnt):
+                cand = loc.nth(i)
                 try:
-                    await self.goto_with_retry(job_page, job_url, retries=3, timeout=30000)
-                    await asyncio.sleep(2)
-                    
-                    # Look for Apply button on detail page
-                    apply_btn = job_page.locator("button#apply-button, button.apply-button, button:has-text('Apply'), a:has-text('Apply')")
-                    
-                    if await apply_btn.count() == 0:
-                        ext_btn = job_page.locator("button:has-text('Apply on company site'), a:has-text('Apply on company site')")
-                        if await ext_btn.count() > 0:
-                            await job_page.close()
-                            return "SKIPPED_EXTERNAL", "Redirects to external company portal"
-                        await job_page.close()
-                        return "FAILED", "Apply button not found on detail page"
-                    
-                    btn_text = await apply_btn.first.text_content() or ""
-                    if "company site" in btn_text.lower():
-                        await job_page.close()
-                        return "SKIPPED_EXTERNAL", "Redirects to external company site"
-                    
-                    if "applied" in btn_text.lower():
-                        await job_page.close()
-                        return "ALREADY_APPLIED", "Already applied button present"
-                    
-                    # Set up listener for popup tabs/windows spawned on click
-                    popup_page = None
-                    def handle_popup(p):
-                        nonlocal popup_page
-                        popup_page = p
+                    if not await cand.is_visible():
+                        continue
+                    txt = (await cand.text_content() or "").strip()
+                    low = txt.lower()
+                    if "filter" in low or "login to apply" in low:
+                        if "login to apply" in low:
+                            return cand, txt
+                        continue
+                    if "apply" in low:
+                        return cand, txt
+                except Exception:
+                    continue
+        return None, ""
 
-                    context.on("page", handle_popup)
-                    
-                    self.log("Clicking Apply button on job detail page...", "DEBUG")
-                    try:
-                        await apply_btn.first.click()
-                    except Exception:
-                        await apply_btn.first.click(force=True)
-                    await asyncio.sleep(3)
-                    
-                    target_page = popup_page if popup_page else job_page
-                    if popup_page:
-                        self.log("Detected new popup window for application questionnaire!", "INFO")
-                        try:
-                            await popup_page.wait_for_load_state("domcontentloaded", timeout=10000)
-                        except Exception:
-                            pass
-                    
-                    # Solve questionnaire across frames/popups
-                    status, notes = await self.solve_questionnaire_on_page(target_page)
-                    
-                    if popup_page and not popup_page.is_closed():
-                        try:
-                            await popup_page.close()
-                        except Exception:
-                            pass
-                    if not job_page.is_closed():
-                        try:
-                            await job_page.close()
-                        except Exception:
-                            pass
-                        
-                    return status, notes
-
-                except Exception as ex:
-                    if not job_page.is_closed():
-                        await job_page.close()
-                    return "FAILED", f"Error in job detail tab: {ex}"
-            
+    async def process_job_application(self, context: BrowserContext, page: Page, card, job_url: str) -> Tuple[str, str]:
+        """Clicks Apply and handles direct apply, chatbot drawers, popup tabs, and dynamic screening forms."""
+        if not job_url:
             return "FAILED", "No valid job URL available"
 
-        except Exception as e:
-            return "FAILED", f"Unhandled error: {e}"
+        job_page = await context.new_page()
+        popup_page: Optional[Page] = None
 
-    def answer_question_from_resume(self, question_text: str, profile) -> str:
-        """Derives a contextual response to screening questions using candidate profile & resume."""
-        q_lower = question_text.lower()
-        
-        if "experience" in q_lower or "year" in q_lower:
-            return str(profile.total_experience_years)
-        if "notice" in q_lower:
-            return str(profile.notice_period_days)
-        if "expected ctc" in q_lower or "expected salary" in q_lower:
-            return str(profile.expected_ctc_lpa)
-        if "current ctc" in q_lower or "current salary" in q_lower or "fixed ctc" in q_lower:
-            return str(profile.current_ctc_lpa)
-        if "location" in q_lower or "city" in q_lower:
-            return profile.current_location
-        if "phone" in q_lower or "mobile" in q_lower:
-            return profile.phone
-        if "why" in q_lower or "fit" in q_lower or "describe" in q_lower or "summary" in q_lower or "relevant" in q_lower:
-            if profile.resume_text:
-                snippet = profile.resume_text.strip()[:250].replace('\n', ' ')
-                return f"I bring strong domain expertise. Summary from my resume: {snippet}"
-            return f"Experienced technical professional with {profile.total_experience_years} years of proven expertise."
-        
-        return "Yes"
+        def handle_popup(p: Page):
+            nonlocal popup_page
+            popup_page = p
 
-    def select_best_option(self, options: List[str], question_context: str, profile) -> int:
-        """Finds the index of the best matching option for a given question context."""
-        q = question_context.lower()
-        
-        # 1. Experience matching
-        if "experience" in q or "year" in q:
-            exp = profile.total_experience_years
-            for i, opt in enumerate(options):
-                opt_l = opt.lower()
-                nums = re.findall(r'\d+', opt_l)
-                if nums:
-                    num_val = int(nums[0])
-                    if abs(num_val - exp) <= 2:
-                        return i
+        context.on("page", handle_popup)
+        try:
+            await self.goto_with_retry(job_page, job_url, retries=3, timeout=30000)
+            await asyncio.sleep(2)
 
-        # 2. Notice period matching
-        if "notice" in q:
-            np_days = profile.notice_period_days
-            for i, opt in enumerate(options):
-                opt_l = opt.lower()
-                if "immediate" in opt_l and np_days <= 15:
-                    return i
-                if str(np_days) in opt_l:
-                    return i
-                if "15" in opt_l or "30" in opt_l or "month" in opt_l:
-                    return i
+            apply_btn, btn_text = await self._find_primary_apply_button(job_page)
+            if not apply_btn:
+                return "FAILED", "Apply button not found on detail page"
 
-        # 3. Salary / CTC matching
-        if "ctc" in q or "salary" in q:
-            ctc = profile.expected_ctc_lpa if "expected" in q else profile.current_ctc_lpa
-            for i, opt in enumerate(options):
-                opt_l = opt.lower()
-                nums = re.findall(r'\d+', opt_l)
-                if nums and int(nums[0]) > 0:
-                    if abs(int(nums[0]) - ctc) <= 5:
-                        return i
+            btn_lower = btn_text.lower()
+            if "login" in btn_lower:
+                return "FAILED", "Session expired (Login to apply shown)"
+            if "company site" in btn_lower and self.settings.agent.skip_external_redirects:
+                return "SKIPPED_EXTERNAL", "Redirects to external company site"
+            if "applied" in btn_lower:
+                return "ALREADY_APPLIED", "Already applied button present"
 
-        # 4. Location / Relocation
-        if "location" in q or "city" in q:
-            loc = profile.current_location.lower()
-            for i, opt in enumerate(options):
-                if loc in opt.lower() or "yes" in opt.lower():
-                    return i
+            self.log("Clicking Apply button on job detail page...", "DEBUG")
+            try:
+                await apply_btn.click()
+            except Exception:
+                await apply_btn.click(force=True)
+            await asyncio.sleep(2.5)
 
-        # 5. Yes / No default
-        for i, opt in enumerate(options):
-            if "yes" in opt.lower() or "agree" in opt.lower():
-                return i
+            target_page = popup_page if popup_page else job_page
+            is_popup = popup_page is not None
+            if popup_page:
+                self.log("Detected new popup window for application questionnaire!", "INFO")
+                try:
+                    await popup_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
 
-        # Default to first non-placeholder option
-        for i, opt in enumerate(options):
-            if opt.strip() and "select" not in opt.lower() and "choose" not in opt.lower():
-                return i
+            return await self.solve_questionnaire_on_page(target_page, is_popup=is_popup)
 
-        return 0
+        except Exception as ex:
+            return "FAILED", f"Error in job detail tab: {ex}"
+        finally:
+            try:
+                context.remove_listener("page", handle_popup)
+            except Exception:
+                pass
+            if popup_page and not popup_page.is_closed():
+                try:
+                    await popup_page.close()
+                except Exception:
+                    pass
+            if not job_page.is_closed():
+                try:
+                    await job_page.close()
+                except Exception:
+                    pass
 
-    async def solve_questionnaire_on_page(self, page: Page) -> (str, str):
-        """Iteratively solves multi-step questionnaires, Chatbot drawer radio pills, and Save buttons."""
-        profile = self.settings.profile
-        
-        max_steps = 6
+    def answer_question_from_resume(self, question_text: str, profile=None) -> str:
+        """Derives a contextual response using Profile -> Resume -> Generic fallback."""
+        if profile is not None and profile is not self.settings.profile:
+            return QuestionAnswerer(profile, self.settings.search).answer_text_question(question_text)
+        return self.qa.answer_text_question(question_text)
+
+    def select_best_option(self, options: List[str], question_context: str, profile=None) -> int:
+        """Finds the best matching option index for single-select questions."""
+        if profile is not None and profile is not self.settings.profile:
+            return QuestionAnswerer(profile, self.settings.search).select_single_option(options, question_context)
+        return self.qa.select_single_option(options, question_context)
+
+    def select_multiple_options(self, options: List[str], question_context: str) -> List[int]:
+        """Finds matching option indices for multi-select checkboxes/pills."""
+        return self.qa.select_multiple_options(options, question_context)
+
+    async def _check_application_success(self, page: Page) -> Optional[str]:
+        """Checks for genuine Naukri application success indicators without false-matching whole document."""
+        try:
+            url_lower = (page.url or "").lower()
+            result = await page.evaluate("""() => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+
+                const successPhrases = [
+                    'you have successfully applied',
+                    'applied successfully',
+                    'successfully applied',
+                    'application submitted',
+                    'your application has been submitted',
+                    'thank you for applying',
+                    'thanks for applying'
+                ];
+
+                // 1. Check dedicated status/toast/message selectors
+                const statusSelectors = [
+                    '.apply-message', '.success-message', '.applied-message',
+                    '.apply-status-header', '[class*="applyStatus"]', '[class*="applied-msg"]',
+                    '[class*="apply-msg"]', '.toast', '[role="alert"]',
+                    '[class*="botMsg"]', 'li[class*="botItem"]', '.chatbot_MessageContainer'
+                ];
+                for (const sel of statusSelectors) {
+                    const els = document.querySelectorAll(sel);
+                    for (const el of els) {
+                        if (!isVisible(el)) continue;
+                        const txt = (el.innerText || '').toLowerCase();
+                        for (const p of successPhrases) {
+                            if (txt.includes(p)) return txt.trim().slice(0, 120);
+                        }
+                    }
+                }
+
+                // 2. Check if Apply button transitioned to "Applied" and no questionnaire drawer is open
+                const drawerSelectors = [
+                    '.chatbot_Drawer', '[class*="chatbot_Drawer"]', '[role="dialog"]',
+                    '.apply-modal', '.questionnaire-modal'
+                ];
+                const hasOpenDrawer = drawerSelectors.some(sel => {
+                    const el = document.querySelector(sel);
+                    return el && isVisible(el);
+                });
+
+                if (!hasOpenDrawer) {
+                    const applyBtns = document.querySelectorAll('#apply-button, button.apply-button, button[class*="apply-button"], [class*="apply-button"]');
+                    for (const btn of applyBtns) {
+                        if (!isVisible(btn)) continue;
+                        const t = (btn.innerText || '').trim().toLowerCase();
+                        if (t === 'applied' || t.includes('already applied')) {
+                            return 'Apply button changed to Applied';
+                        }
+                    }
+                }
+
+                // 3. Check short leaf nodes for explicit confirmation
+                const leaves = document.querySelectorAll('h1, h2, h3, p, span, div.msg');
+                for (const el of leaves) {
+                    if (!isVisible(el) || el.children.length > 2) continue;
+                    const txt = (el.innerText || '').trim().toLowerCase();
+                    if (txt.length > 180) continue;
+                    for (const p of successPhrases) {
+                        if (txt.includes(p)) return txt;
+                    }
+                }
+
+                return null;
+            }""")
+            if result:
+                return str(result)
+            if any(k in url_lower for k in ("apply-success", "application-submitted", "/myapply")):
+                return "Redirected to application confirmation page"
+        except Exception:
+            pass
+        return None
+
+    async def _find_questionnaire_root(self, frame: Frame, is_popup: bool = False) -> Optional[Locator]:
+        """Locates the active questionnaire / chatbot drawer / modal container inside a frame."""
+        container_selectors = [
+            "div.chatbot_Drawer",
+            "div[class*='chatbot_Drawer']",
+            "div[id*='chatbot']",
+            "div[class*='chatbot']",
+            "div[role='dialog']",
+            "div.apply-modal",
+            "div.questionnaire-modal",
+            "div[class*='questionnaire']",
+            "div.modal-content",
+            "div.drawer-wrapper",
+            "form[class*='apply']",
+            "form[class*='question']",
+        ]
+        for sel in container_selectors:
+            loc = frame.locator(sel)
+            cnt = await loc.count()
+            for i in range(cnt):
+                cand = loc.nth(i)
+                try:
+                    if await cand.is_visible():
+                        return cand
+                except Exception:
+                    continue
+
+        if is_popup or "apply" in (frame.url or "").lower():
+            for sel in ["form", "main", "body"]:
+                loc = frame.locator(sel)
+                if await loc.count() > 0:
+                    return loc.first
+        return None
+
+    async def _extract_chatbot_question(self, root: Locator) -> str:
+        """Extracts the latest active bot/question text inside a chatbot drawer or form."""
+        try:
+            txt = await root.evaluate("""(rootEl) => {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const s = window.getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity) > 0;
+                };
+                const qSelectors = [
+                    '.botMsg', 'div[class*="botMsg"]', 'li[class*="botItem"]',
+                    'div[class*="botItem"]', '.msg-txt', '[class*="questionText"]',
+                    '[class*="question-title"]', 'legend', 'h3', 'h4'
+                ];
+                let candidates = [];
+                for (const sel of qSelectors) {
+                    rootEl.querySelectorAll(sel).forEach(el => {
+                        if (isVisible(el)) {
+                            const t = (el.innerText || '').trim();
+                            if (t && t.length > 2) candidates.push(t);
+                        }
+                    });
+                    if (candidates.length > 0) break;
+                }
+                if (candidates.length > 0) {
+                    return candidates[candidates.length - 1];
+                }
+                return '';
+            }""")
+            return (txt or "").strip()
+        except Exception:
+            return ""
+
+    async def _extract_element_question(self, el: Locator, root: Locator, fallback_question: str = "") -> str:
+        """Finds the closest question/label text associated with a specific input, select, or group."""
+        try:
+            q = await el.evaluate("""(node, rootEl) => {
+                const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+                const parts = [];
+
+                // 1. Explicit <label for="id">
+                if (node.id) {
+                    const lbl = (rootEl || document).querySelector('label[for="' + CSS.escape(node.id) + '"]');
+                    if (lbl) parts.push(clean(lbl.innerText));
+                }
+                // 2. aria-labelledby / aria-label / placeholder / name
+                const ariaLblBy = node.getAttribute('aria-labelledby');
+                if (ariaLblBy) {
+                    const ref = document.getElementById(ariaLblBy);
+                    if (ref) parts.push(clean(ref.innerText));
+                }
+                if (node.getAttribute('aria-label')) parts.push(clean(node.getAttribute('aria-label')));
+                if (node.getAttribute('placeholder')) parts.push(clean(node.getAttribute('placeholder')));
+
+                // 3. Walk up ancestors looking for this field's own question container / label
+                let curr = node;
+                for (let depth = 0; depth < 4 && curr && curr !== rootEl; depth++) {
+                    const parent = curr.parentElement;
+                    if (!parent) break;
+
+                    // Only inspect immediate preceding sibling at depth 0 (when sibling is a label/heading, not another field block)
+                    if (depth === 0) {
+                        let prev = curr.previousElementSibling;
+                        if (prev && !prev.querySelector('input, select, textarea')) {
+                            const pt = clean(prev.innerText);
+                            if (pt && pt.length > 2 && pt.length < 250) parts.push(pt);
+                        }
+                    }
+
+                    // Stop if parent wraps multiple independent inputs (unless it's a radio/checkbox group)
+                    const fieldCount = parent.querySelectorAll('input:not([type="radio"]):not([type="checkbox"]), select, textarea').length;
+                    if (depth > 0 && fieldCount > 1) break;
+
+                    // Label or heading directly inside this field's parent
+                    const qEl = parent.querySelector(':scope > label, :scope > .label, :scope > legend, :scope > [class*="question"], :scope > [class*="title"], :scope > p, :scope > span');
+                    if (qEl && qEl !== node && !qEl.contains(node) && !qEl.querySelector('input, select, textarea')) {
+                        const qt = clean(qEl.innerText);
+                        if (qt && qt.length > 2 && qt.length < 250) parts.push(qt);
+                    }
+                    curr = parent;
+                }
+                return parts.filter(Boolean).join(' | ');
+            }""", await root.element_handle())
+            combined = f"{fallback_question} | {q}".strip(" |")
+            return combined if combined else fallback_question
+        except Exception:
+            return fallback_question
+
+    async def _solve_frame_root(self, root: Locator, is_chatbot: bool = False) -> Tuple[int, str]:
+        """Solves text inputs, selects, custom dropdowns, radio groups, checkboxes, and chatbot pills inside root."""
+        fields_answered = 0
+        latest_q = await self._extract_chatbot_question(root) if is_chatbot else ""
+
+        # --- 1. Written Inputs (input text/number/tel/email/untyped, textarea, contenteditable) ---
+        text_selectors = (
+            "input[type='text'], input[type='number'], input[type='tel'], input[type='email'], "
+            "input:not([type]), textarea, div[contenteditable='true'], [contenteditable='true']"
+        )
+        text_inputs = await root.locator(text_selectors).all()
+        for inp in text_inputs:
+            try:
+                if not await inp.is_visible():
+                    continue
+                is_disabled = await inp.evaluate("""el => {
+                    if (el.disabled || el.readOnly) return true;
+                    if (el.closest('header, nav, [class*="nI-gNb"], [class*="suggestor"]')) return true;
+                    const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+                    if (ph.includes('search jobs') || ph.includes('enter skills') || ph.includes('enter keyword')) return true;
+                    return false;
+                }""")
+                if is_disabled:
+                    continue
+
+                is_ce = await inp.evaluate("el => el.isContentEditable === true")
+                current_val = (await inp.inner_text() if is_ce else await inp.input_value()).strip()
+                placeholder = (await inp.get_attribute("placeholder") or "").strip()
+                input_type = (await inp.get_attribute("type") or "text").lower()
+                name_attr = (await inp.get_attribute("name") or "").strip()
+
+                # In multi-field static forms, skip already-filled inputs unless they hold placeholder text
+                if current_val and not is_chatbot and current_val.lower() != placeholder.lower():
+                    continue
+                if current_val and is_chatbot and current_val.lower() != placeholder.lower():
+                    # Already filled during this step
+                    continue
+
+                q_text = await self._extract_element_question(inp, root, latest_q)
+                hint = f"{input_type} {placeholder} {name_attr}"
+                ans = self.qa.answer_question_from_resume(q_text, hint) if hasattr(self.qa, "answer_question_from_resume") else self.qa.answer_text_question(q_text, hint)
+
+                # If input type=number, guarantee numeric output
+                if input_type == "number" and not re.match(r"^-?\d+(?:\.\d+)?$", ans.strip()):
+                    nums = re.findall(r"\d+(?:\.\d+)?", ans)
+                    ans = nums[0] if nums else str(int(self.settings.profile.total_experience_years))
+
+                self.log(f"Answering written question '{q_text[:70]}' -> '{ans[:60]}'", "DEBUG")
+                if is_ce:
+                    await inp.click()
+                    await inp.evaluate("el => { el.innerText = ''; }")
+                    await inp.press_sequentially(ans, delay=15)
+                else:
+                    await inp.click()
+                    await inp.fill(ans)
+                    await inp.evaluate("el => { el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); }")
+                fields_answered += 1
+            except Exception as e:
+                self.log(f"Text input handling skipped: {e}", "DEBUG")
+
+        # --- 2. Standard HTML <select> Dropdowns ---
+        selects = await root.locator("select").all()
+        for sel in selects:
+            try:
+                if not await sel.is_visible() or await sel.is_disabled():
+                    continue
+                q_text = await self._extract_element_question(sel, root, latest_q)
+                opts = await sel.locator("option").all()
+                opt_texts = [(await o.text_content() or "").strip() for o in opts]
+                if len(opt_texts) > 1:
+                    best_idx = self.qa.select_single_option(opt_texts, q_text)
+                    val = await opts[best_idx].get_attribute("value")
+                    self.log(f"Selecting dropdown option '{opt_texts[best_idx]}' for '{q_text[:60]}'", "DEBUG")
+                    if val is not None:
+                        await sel.select_option(value=val)
+                    else:
+                        await sel.select_option(index=best_idx)
+                    fields_answered += 1
+            except Exception:
+                pass
+
+        # --- 3. Custom UI Dropdowns & Comboboxes ---
+        custom_dds = await root.locator("div[role='combobox'], .select-control, .dropdown-title, div[class*='select__control'], div[class*='dropdown-trigger']").all()
+        for dd in custom_dds:
+            try:
+                if not await dd.is_visible():
+                    continue
+                q_text = await self._extract_element_question(dd, root, latest_q)
+                await dd.click(force=True)
+                await asyncio.sleep(0.4)
+                option_items = await root.locator("div[role='option'], li[role='option'], li[class*='option'], div[class*='option']:not([class*='options']), span[class*='option']").all()
+                visible_opts = []
+                for item in option_items:
+                    if await item.is_visible():
+                        visible_opts.append(item)
+                if visible_opts:
+                    opt_texts = [(await o.text_content() or "").strip() for o in visible_opts]
+                    best_idx = self.qa.select_single_option(opt_texts, q_text)
+                    self.log(f"Selecting custom dropdown '{opt_texts[best_idx]}' for '{q_text[:60]}'", "DEBUG")
+                    await visible_opts[best_idx].click(force=True)
+                    fields_answered += 1
+            except Exception:
+                pass
+
+        # --- 4. Radio Button Groups (Single-Select) ---
+        radios_handled = await self._handle_radio_groups(root, latest_q)
+        fields_answered += radios_handled
+
+        # --- 5. Checkbox Groups (Multi-Select) ---
+        checks_handled = await self._handle_checkbox_groups(root, latest_q)
+        fields_answered += checks_handled
+
+        # --- 6. Chatbot Option Pills / Chips (when not backed by native radio/checkbox inputs) ---
+        if radios_handled == 0 and checks_handled == 0:
+            pills_handled = await self._handle_chatbot_pills(root, latest_q)
+            fields_answered += pills_handled
+
+        return fields_answered, latest_q
+
+    async def _handle_radio_groups(self, root: Locator, latest_q: str) -> int:
+        """Groups radio buttons by name/container and selects the single best option per group."""
+        radios = await root.locator("input[type='radio']").all()
+        if not radios:
+            return 0
+
+        groups: Dict[str, List[Tuple[Locator, str, str]]] = {}
+        for idx, rad in enumerate(radios):
+            try:
+                info = await rad.evaluate("""(el, rootEl) => {
+                    if (el.disabled) return null;
+                    const s = window.getComputedStyle(el.parentElement || el);
+                    if (s.display === 'none' || s.visibility === 'hidden') return null;
+
+                    let lblText = '';
+                    if (el.id) {
+                        const lbl = (rootEl || document).querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                        if (lbl) lblText = (lbl.innerText || '').trim();
+                    }
+                    if (!lblText) {
+                        const wrapLbl = el.closest('label');
+                        if (wrapLbl) lblText = (wrapLbl.innerText || '').trim();
+                    }
+                    if (!lblText && el.parentElement) {
+                        lblText = (el.parentElement.innerText || '').trim();
+                    }
+                    const name = el.getAttribute('name') || '';
+                    const grpEl = el.closest('fieldset, [role="radiogroup"], [class*="InputContainer"], [class*="radio-group"], [class*="question"], [class*="form-group"], ul, form') || el.parentElement?.parentElement;
+                    const grpKey = name ? ('name:' + name) : ('grp:' + (grpEl ? Array.from(document.querySelectorAll('*')).indexOf(grpEl) : '0'));
+                    return { lblText, grpKey, checked: !!el.checked };
+                }""", await root.element_handle())
+                if not info or not info["lblText"]:
+                    continue
+                groups.setdefault(info["grpKey"], []).append((rad, info["lblText"], info["checked"]))
+            except Exception:
+                continue
+
+        answered = 0
+        for grp_key, items in groups.items():
+            # Skip if an option in this radio group is already selected (unless chatbot active group)
+            if any(checked for _, _, checked in items):
+                continue
+            opt_texts = [lbl for _, lbl, _ in items]
+            q_text = await self._extract_element_question(items[0][0], root, latest_q)
+            best_idx = self.qa.select_single_option(opt_texts, q_text)
+            chosen_rad, chosen_lbl, _ = items[best_idx]
+            self.log(f"Single-select radio '{chosen_lbl}' for '{q_text[:60]}'", "DEBUG")
+            try:
+                # Try clicking associated label first (handles custom CSS hidden inputs cleanly)
+                rad_id = await chosen_rad.get_attribute("id")
+                clicked = False
+                if rad_id:
+                    lbl_loc = root.locator(f"label[for='{rad_id}']")
+                    if await lbl_loc.count() > 0 and await lbl_loc.first.is_visible():
+                        await lbl_loc.first.click(force=True)
+                        clicked = True
+                if not clicked:
+                    await chosen_rad.check(force=True)
+                answered += 1
+            except Exception:
+                try:
+                    await chosen_rad.click(force=True)
+                    answered += 1
+                except Exception:
+                    pass
+        return answered
+
+    async def _handle_checkbox_groups(self, root: Locator, latest_q: str) -> int:
+        """Groups checkboxes by question container and selects all matching options (Multi-Select)."""
+        checks = await root.locator("input[type='checkbox']").all()
+        if not checks:
+            return 0
+
+        groups: Dict[str, List[Tuple[Locator, str, bool]]] = {}
+        for chk in checks:
+            try:
+                info = await chk.evaluate("""(el, rootEl) => {
+                    if (el.disabled) return null;
+                    const s = window.getComputedStyle(el.parentElement || el);
+                    if (s.display === 'none' || s.visibility === 'hidden') return null;
+
+                    let lblText = '';
+                    if (el.id) {
+                        const lbl = (rootEl || document).querySelector('label[for="' + CSS.escape(el.id) + '"]');
+                        if (lbl) lblText = (lbl.innerText || '').trim();
+                    }
+                    if (!lblText) {
+                        const wrapLbl = el.closest('label');
+                        if (wrapLbl) lblText = (wrapLbl.innerText || '').trim();
+                    }
+                    if (!lblText && el.parentElement) {
+                        lblText = (el.parentElement.innerText || '').trim();
+                    }
+                    const grpEl = el.closest('fieldset, [role="group"], [class*="InputContainer"], [class*="checkbox-group"], [class*="question"], [class*="form-group"], ul, form') || el.parentElement?.parentElement;
+                    const grpKey = 'chk:' + (grpEl ? Array.from(document.querySelectorAll('*')).indexOf(grpEl) : '0');
+                    return { lblText, grpKey, checked: !!el.checked };
+                }""", await root.element_handle())
+                if not info or not info["lblText"]:
+                    continue
+                groups.setdefault(info["grpKey"], []).append((chk, info["lblText"], info["checked"]))
+            except Exception:
+                continue
+
+        answered = 0
+        for grp_key, items in groups.items():
+            if any(checked for _, _, checked in items):
+                continue
+            opt_texts = [lbl for _, lbl, _ in items]
+            q_text = await self._extract_element_question(items[0][0], root, latest_q)
+            chosen_indices = self.qa.select_multiple_options(opt_texts, q_text)
+            for idx in chosen_indices:
+                chosen_chk, chosen_lbl, _ = items[idx]
+                self.log(f"Multi-select checkbox '{chosen_lbl}' for '{q_text[:60]}'", "DEBUG")
+                try:
+                    chk_id = await chosen_chk.get_attribute("id")
+                    clicked = False
+                    if chk_id:
+                        lbl_loc = root.locator(f"label[for='{chk_id}']")
+                        if await lbl_loc.count() > 0 and await lbl_loc.first.is_visible():
+                            await lbl_loc.first.click(force=True)
+                            clicked = True
+                    if not clicked:
+                        await chosen_chk.check(force=True)
+                    answered += 1
+                except Exception:
+                    try:
+                        await chosen_chk.click(force=True)
+                        answered += 1
+                    except Exception:
+                        pass
+        return answered
+
+    async def _handle_chatbot_pills(self, root: Locator, latest_q: str) -> int:
+        """Handles Naukri chatbot clickable option pills/chips (both single-select and multi-select)."""
+        pill_selector = (
+            "[role='radio'], [role='checkbox'], [role='option'], "
+            "div[class*='ssrc__radio'], div[class*='mcc__'], "
+            "div[class*='chip'], button[class*='chip'], li[class*='option'], "
+            ".bot-option, .option-text, div[class*='optionPill']"
+        )
+        pills = await root.locator(pill_selector).all()
+        visible_pills: List[Tuple[Locator, str, bool]] = []
+        seen_texts = set()
+
+        for pill in pills:
+            try:
+                if not await pill.is_visible():
+                    continue
+                txt = (await pill.text_content() or "").strip()
+                if not txt or len(txt) > 80 or txt in seen_texts:
+                    continue
+                # Skip action buttons disguised as pills
+                if txt.lower() in ("save", "submit", "next", "continue", "send", "close", "cancel"):
+                    continue
+                role = (await pill.get_attribute("role") or "").lower()
+                cls = (await pill.get_attribute("class") or "").lower()
+                is_multi_pill = (role == "checkbox") or any(k in cls for k in ("mcc__", "multi", "checkbox"))
+                seen_texts.add(txt)
+                visible_pills.append((pill, txt, is_multi_pill))
+            except Exception:
+                continue
+
+        if not visible_pills:
+            return 0
+
+        opt_texts = [t for _, t, _ in visible_pills]
+        q_lower = latest_q.lower()
+        is_multi = any(m for _, _, m in visible_pills) or any(
+            k in q_lower for k in ("select all", "multiple", "which of the following", "skills you have", "technologies")
+        )
+
+        answered = 0
+        if is_multi:
+            indices = self.qa.select_multiple_options(opt_texts, latest_q)
+            for idx in indices:
+                pill, txt, _ = visible_pills[idx]
+                self.log(f"Selecting multi-select chatbot pill: '{txt}'", "DEBUG")
+                try:
+                    await pill.click()
+                except Exception:
+                    await pill.click(force=True)
+                answered += 1
+        else:
+            best_idx = self.qa.select_single_option(opt_texts, latest_q)
+            pill, txt, _ = visible_pills[best_idx]
+            self.log(f"Selecting single-select chatbot pill: '{txt}'", "DEBUG")
+            try:
+                await pill.click()
+            except Exception:
+                await pill.click(force=True)
+            answered += 1
+
+        return answered
+
+    async def _find_action_button(self, root: Locator) -> Optional[Locator]:
+        """Finds the genuine Save / Submit / Next / Send button inside the questionnaire container."""
+        selectors = [
+            "button:has-text('Save')",
+            "button:has-text('Submit')",
+            "button:has-text('Continue')",
+            "button:has-text('Next')",
+            "button:has-text('Send')",
+            "button:has-text('Apply')",
+            "input[type='submit']",
+            ".saveBtn",
+            ".bot-save-btn",
+            "div.sendMsg",
+            "button.sendMsg",
+            "[class*='sendMsg']",
+            "[class*='saveBtn']",
+            "[role='button']:has-text('Save')",
+            "[role='button']:has-text('Submit')",
+        ]
+        for sel in selectors:
+            btns = root.locator(sel)
+            cnt = await btns.count()
+            for i in range(cnt):
+                cand = btns.nth(i)
+                try:
+                    if not await cand.is_visible():
+                        continue
+                    is_disabled = await cand.evaluate("""el => {
+                        if (el.disabled) return true;
+                        const ariaDis = el.getAttribute('aria-disabled');
+                        if (ariaDis === 'true') return true;
+                        const cls = (el.className || '').toString().toLowerCase();
+                        if (cls.includes('disabled')) return true;
+                        return false;
+                    }""")
+                    if is_disabled:
+                        continue
+                    txt = (await cand.text_content() or "").strip().lower()
+                    if any(bad in txt for bad in ("skip", "cancel", "close", "dismiss")):
+                        continue
+                    return cand
+                except Exception:
+                    continue
+        return None
+
+    async def solve_questionnaire_on_page(self, page: Page, is_popup: bool = False) -> Tuple[str, str]:
+        """Iteratively solves Naukri chatbot drawers, single/multi-selects, written inputs, and forms."""
+        max_steps = 15
+        last_signature = None
+        stagnant_steps = 0
+
         for step in range(max_steps):
             try:
-                # 1. Check for immediate application success indicators
-                success = page.locator(".apply-message, .success-message, .applied-message, :has-text('applied successfully'), :has-text('Successfully Applied')")
-                if await success.count() > 0:
-                    return "APPLIED", "Application submitted successfully"
+                # 1. Check for genuine success confirmation
+                success_msg = await self._check_application_success(page)
+                if success_msg:
+                    return "APPLIED", f"Application submitted ({success_msg})"
 
-                # Collect all active frames (main frame + child iframes)
-                all_frames = [page.main_frame] + page.frames
+                all_frames = list(dict.fromkeys(page.frames))
                 fields_answered = 0
+                clicked_action = False
+                current_question = ""
+                found_any_root = False
 
                 for frame in all_frames:
-                    try:
-                        # --- A. Process Text / Number Inputs ---
-                        text_inputs = await frame.locator("input[type='text'], input[type='number'], textarea").all()
-                        for inp in text_inputs:
-                            if not await inp.is_visible():
-                                continue
-                            placeholder = (await inp.get_attribute("placeholder") or "").lower()
-                            name_attr = (await inp.get_attribute("name") or "").lower()
-                            aria_label = (await inp.get_attribute("aria-label") or "").lower()
-                            parent_text = await inp.evaluate("el => el.parentElement ? el.parentElement.innerText : ''")
-                            combined = f"{placeholder} {name_attr} {aria_label} {parent_text}".lower()
-                            
-                            ans = self.answer_question_from_resume(combined, profile)
-                            await inp.fill(ans)
-                            fields_answered += 1
+                    root = await self._find_questionnaire_root(frame, is_popup=is_popup)
+                    if not root:
+                        continue
+                    found_any_root = True
 
-                        # --- B. Process Standard HTML <select> Dropdowns ---
-                        selects = await frame.locator("select").all()
-                        for sel in selects:
-                            if not await sel.is_visible():
-                                continue
-                            parent_text = await sel.evaluate("el => el.parentElement ? el.parentElement.innerText : ''")
-                            opts = await sel.locator("option").all()
-                            opt_texts = [await o.text_content() or "" for o in opts]
-                            
-                            if len(opt_texts) > 1:
-                                best_idx = self.select_best_option(opt_texts, parent_text, profile)
-                                val = await opts[best_idx].get_attribute("value")
-                                if val is not None:
-                                    await sel.select_option(value=val)
-                                else:
-                                    await sel.select_option(index=best_idx)
-                                fields_answered += 1
+                    root_cls = (await root.get_attribute("class") or "").lower()
+                    root_id = (await root.get_attribute("id") or "").lower()
+                    is_chatbot = "chatbot" in root_cls or "chatbot" in root_id or (await root.locator(".botMsg, div[class*='botMsg'], li[class*='botItem']").count() > 0)
 
-                        # --- C. Process Custom UI Dropdowns & Comboboxes ---
-                        custom_dropdowns = await frame.locator("div[class*='select'], div[class*='dropdown'], div[class*='combo'], div[role='combobox'], .select-control, .dropdown-title").all()
-                        for dd in custom_dropdowns:
-                            if not await dd.is_visible():
-                                continue
-                            try:
-                                dd_text = await dd.evaluate("el => el.parentElement ? el.parentElement.innerText : ''")
-                                await dd.click(force=True)
-                                await asyncio.sleep(0.5)
-                                
-                                # Find opened option items
-                                option_items = await frame.locator("li[class*='option'], div[class*='option'], span[class*='option'], div[role='option']").all()
-                                if len(option_items) > 0:
-                                    opt_texts = [await opt.text_content() or "" for opt in option_items]
-                                    best_idx = self.select_best_option(opt_texts, dd_text, profile)
-                                    await option_items[best_idx].click(force=True)
-                                    fields_answered += 1
-                            except Exception:
-                                pass
+                    answered, q_text = await self._solve_frame_root(root, is_chatbot=is_chatbot)
+                    fields_answered += answered
+                    if q_text:
+                        current_question = q_text
 
-                        # --- D. Process Radio Inputs, Labels, and Chatbot Pill Cards ---
-                        # 1. Check hidden/visible radio inputs with force=True fallback
-                        radios = await frame.locator("input[type='radio'], input[type='checkbox']").all()
-                        for rad in radios:
-                            try:
-                                parent_text = await rad.evaluate("el => el.parentElement ? el.parentElement.innerText : ''")
-                                if "yes" in parent_text.lower() or "immediate" in parent_text.lower() or "agree" in parent_text.lower():
-                                    try:
-                                        await rad.check(force=True)
-                                    except Exception:
-                                        await rad.click(force=True)
-                                    fields_answered += 1
-                                else:
-                                    if not await rad.is_checked():
-                                        try:
-                                            await rad.check(force=True)
-                                        except Exception:
-                                            await rad.click(force=True)
-                                        fields_answered += 1
-                            except Exception:
-                                pass
-
-                        # 2. Check Chatbot Drawer option pills / cards (e.g. Yes / No / Skip option cards in screenshot)
-                        option_pills = await frame.locator("label, div[class*='radio'], div[class*='option'], li[class*='option'], div[class*='chip'], div[class*='pill'], button[class*='chip'], .bot-option, .option-text").all()
-                        for pill in option_pills:
-                            if not await pill.is_visible():
-                                continue
-                            text = (await pill.text_content() or "").strip()
-                            text_lower = text.lower()
-                            
-                            # Match chatbot radio card options (e.g., "Yes", "No", "Skip this question")
-                            if text_lower in ["yes", "no", "skip this question", "immediate", "15 days", "30 days", "1 month", "2 months", "3 months"] or text_lower.startswith("yes"):
-                                if "yes" in text_lower or "immediate" in text_lower or profile.current_location.lower() in text_lower:
-                                    self.log(f"Selecting chatbot drawer option: '{text}'", "DEBUG")
-                                    try:
-                                        await pill.click()
-                                    except Exception:
-                                        await pill.click(force=True)
-                                    fields_answered += 1
-                                    break
-
-                    except Exception as frame_err:
-                        pass
-
-                # --- E. Look for Submit / Save / Next / Continue Action Buttons ---
-                action_btn = None
-                for frame in all_frames:
-                    try:
-                        # Include Save button inside Naukri Chatbot Drawer (as seen in screenshot)
-                        btns = frame.locator("button:has-text('Save'), button:has-text('Submit'), button:has-text('Continue'), button:has-text('Next'), button:has-text('Apply'), div:has-text('Save'), .saveBtn, .bot-save-btn, input[type='submit']")
-                        count = await btns.count()
-                        for b_idx in range(count):
-                            cand = btns.nth(b_idx)
-                            if await cand.is_visible():
-                                action_btn = cand
-                                break
-                        if action_btn:
+                    # Try clicking Save / Submit / Send / Next inside this root
+                    action_btn = await self._find_action_button(root)
+                    if action_btn:
+                        btn_text = (await action_btn.text_content() or "Submit").strip()
+                        self.log(f"[Step {step+1}] Clicking action button: '{btn_text}'", "DEBUG")
+                        try:
+                            await action_btn.click()
+                        except Exception:
+                            await action_btn.click(force=True)
+                        clicked_action = True
+                        await asyncio.sleep(2.0)
+                        break
+                    elif answered > 0 and is_chatbot:
+                        # Some chatbot text fields submit on Enter key
+                        try:
+                            await page.keyboard.press("Enter")
+                            clicked_action = True
+                            await asyncio.sleep(2.0)
                             break
-                    except Exception:
-                        pass
+                        except Exception:
+                            pass
 
-                if action_btn:
-                    btn_text = (await action_btn.text_content() or "Action").strip()
-                    self.log(f"[Step {step+1}] Clicking chatbot drawer button: '{btn_text}'", "DEBUG")
-                    try:
-                        await action_btn.click()
-                    except Exception:
-                        await action_btn.click(force=True)
-                    await asyncio.sleep(2.5)
+                # Check again right after clicking action
+                success_msg = await self._check_application_success(page)
+                if success_msg:
+                    return "APPLIED", f"Application submitted ({success_msg})"
+
+                if not found_any_root:
+                    if step == 0:
+                        # Give page one more brief moment for toast or drawer animation
+                        await asyncio.sleep(1.5)
+                        success_msg = await self._check_application_success(page)
+                        if success_msg:
+                            return "APPLIED", f"Application submitted ({success_msg})"
+                        return "FAILED", "No confirmation or questionnaire appeared after clicking Apply"
+                    # Drawer closed cleanly after answering/submitting previous step!
+                    return "APPLIED", "Questionnaire completed and drawer closed"
+
+                sig = (current_question, fields_answered, clicked_action)
+                if sig == last_signature and fields_answered == 0 and not clicked_action:
+                    stagnant_steps += 1
+                    if stagnant_steps >= 2:
+                        note = f"Stuck on question: '{current_question[:80]}'" if current_question else "No actionable controls found in questionnaire"
+                        return "SKIPPED_QUESTION", note
+                elif sig == last_signature and current_question:
+                    stagnant_steps += 1
+                    if stagnant_steps >= 3:
+                        return "SKIPPED_QUESTION", f"Could not advance past: '{current_question[:80]}'"
                 else:
-                    if fields_answered > 0 or step > 0:
-                        return "APPLIED", "Answered chatbot drawer question and saved"
-                    break
+                    stagnant_steps = 0
+                last_signature = sig
+
+                if not clicked_action and fields_answered == 0:
+                    await asyncio.sleep(1.0)
 
             except Exception as e:
                 self.log(f"Questionnaire solver error at step {step+1}: {e}", "WARNING")
-                break
+                return "FAILED", f"Questionnaire error at step {step+1}: {e}"
 
-        return "APPLIED", "Completed application interaction"
+        # If loop finished without explicit confirmation, verify once more before deciding
+        success_msg = await self._check_application_success(page)
+        if success_msg:
+            return "APPLIED", f"Application submitted ({success_msg})"
+        return "SKIPPED_QUESTION", "Reached max questionnaire steps without submission confirmation"
