@@ -13,6 +13,7 @@ user_data_dir/
 
 # Secret & persistent config files
 config.json
+uploads/
 
 # Python cache & OS files
 __pycache__/

@@ -188,6 +188,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const p = cfg.profile || {};
       document.getElementById("full_name").value = p.full_name || "";
       document.getElementById("email").value = p.email || "";
+      document.getElementById("portal_password").value = p.portal_password || "";
+      document.getElementById("resume_file_path").value = p.resume_file_path || "";
       document.getElementById("phone").value = p.phone || "";
       document.getElementById("total_experience_years").value = p.total_experience_years ?? 2.5;
       document.getElementById("notice_period_days").value = p.notice_period_days ?? 30;
@@ -239,6 +241,36 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Upload Resume PDF/DOCX for External Portals
+  const resumeFileUpload = document.getElementById("resume_file_upload");
+  if (resumeFileUpload) {
+    resumeFileUpload.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const base64 = String(reader.result).split(",")[1] || "";
+          const res = await fetch("/api/resume/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: file.name, content_base64: base64 })
+          });
+          const data = await res.json();
+          if (res.ok && data.status === "success") {
+            document.getElementById("resume_file_path").value = data.resume_file_path;
+            appendLog(`Resume file '${data.filename}' uploaded for external portals!`, "SUCCESS");
+          } else {
+            appendLog(`Resume upload failed: ${data.detail || "Unknown error"}`, "ERROR");
+          }
+        };
+        reader.readAsDataURL(file);
+      } catch (err) {
+        appendLog(`Resume upload error: ${err}`, "ERROR");
+      }
+    });
+  }
+
   // Save Config
   configForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -254,6 +286,8 @@ document.addEventListener("DOMContentLoaded", () => {
       profile: {
         full_name: document.getElementById("full_name").value,
         email: document.getElementById("email").value || "candidate@example.com",
+        portal_password: document.getElementById("portal_password").value || "",
+        resume_file_path: document.getElementById("resume_file_path").value || "",
         phone: document.getElementById("phone").value,
         total_experience_years: parseFloat(document.getElementById("total_experience_years").value) || 0,
         notice_period_days: parseInt(document.getElementById("notice_period_days").value) || 30,

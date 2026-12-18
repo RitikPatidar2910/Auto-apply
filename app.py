@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import re
 from pathlib import Path
@@ -83,6 +84,33 @@ async def process_resume(payload: ResumePayload):
         "extracted_skills": found_skills,
         "search_keywords": settings.search.keywords
     }
+
+class ResumeFileUploadPayload(BaseModel):
+    filename: str
+    content_base64: str
+
+
+@app.post("/api/resume/upload")
+async def upload_resume_file(payload: ResumeFileUploadPayload):
+    safe_name = Path(payload.filename).name
+    if not safe_name or not safe_name.lower().endswith((".pdf", ".doc", ".docx")):
+        raise HTTPException(status_code=400, detail="Only .pdf, .doc, or .docx resume files are supported.")
+    try:
+        raw_bytes = base64.b64decode(payload.content_base64)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 file content.")
+
+    uploads_dir = Path(__file__).parent / "uploads"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    dest = uploads_dir / safe_name
+    dest.write_bytes(raw_bytes)
+
+    settings = load_settings()
+    settings.profile.resume_file_path = str(dest)
+    save_settings(settings)
+    broadcast_log(f"Uploaded resume file '{safe_name}' for external portal applications.", "SUCCESS")
+    return {"status": "success", "resume_file_path": str(dest), "filename": safe_name}
+
 
 @app.post("/api/config")
 async def update_config(settings: AppSettings):

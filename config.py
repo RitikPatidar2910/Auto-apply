@@ -18,6 +18,8 @@ class UserProfileConfig(BaseModel):
     full_name: str = Field(default="Candidate Name")
     email: str = Field(default="candidate@example.com")
     phone: str = Field(default="9876543210")
+    portal_password: str = Field(default="", description="Shared password for external career portal login/signup")
+    resume_file_path: str = Field(default="", description="Optional path to PDF/DOCX resume file for external uploads")
     total_experience_years: float = Field(default=2.5)
     notice_period_days: int = Field(default=30)
     current_ctc_lpa: float = Field(default=10.0)

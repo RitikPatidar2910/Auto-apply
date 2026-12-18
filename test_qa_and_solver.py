@@ -69,7 +69,13 @@ def test_qa_engine():
     assert float(sb_yrs) >= 1.0, f"Expected >= 1.0 years in Spring Boot, got {sb_yrs}"
 
     unknown_skill_yrs = qa.answer_text_question("How many years of experience in Rust?", "number")
-    assert unknown_skill_yrs == "0", f"Expected 0 for Rust not in resume, got {unknown_skill_yrs}"
+    assert unknown_skill_yrs == "2.3", f"Expected 2.3 fallback for Rust not in resume, got {unknown_skill_yrs}"
+
+    yrs_abbrev = qa.answer_text_question("Angular (in yrs)", "number")
+    assert yrs_abbrev == "2.3", f"Expected 2.3 fallback for 'Angular (in yrs)', got {yrs_abbrev}"
+
+    generic_num = qa.answer_text_question("ReactJS", "number")
+    assert generic_num == "2.3", f"Expected 2.3 fallback for numeric tech stack field, got {generic_num}"
 
     qual = qa.answer_text_question("What is your highest educational qualification?")
     assert "MCA" in qual, f"Expected MCA from resume, got {qual}"
@@ -318,6 +324,180 @@ async def test_playwright_chatbot_and_form():
     print("✅ All Playwright mock chatbot & form integration tests passed!")
 
 
+async def test_external_portal_solver():
+    print("Running External Career Portal (Sign In -> Sign Up -> Resume Upload -> Submit & Gates) tests...")
+    from external_portal import ExternalPortalSolver
+
+    settings = build_test_settings()
+    settings.profile.portal_password = "TestPortal#Password99"
+    settings.agent.skip_external_redirects = False
+    qa = QuestionAnswerer(settings.profile, settings.search)
+    solver = ExternalPortalSolver(qa, settings)
+
+    external_ats_html = """
+    <!DOCTYPE html>
+    <html>
+    <body>
+      <div id="app"></div>
+      <script>
+        const app = document.getElementById('app');
+        window.__extLog = {};
+        let stage = 'landing';
+
+        function render() {
+          if (stage === 'landing') {
+            app.innerHTML = `
+              <h1>Senior Software Engineer - External Corp</h1>
+              <button id="apply-now">Apply Now</button>
+            `;
+            document.getElementById('apply-now').onclick = () => { stage = 'signin'; render(); };
+          } else if (stage === 'signin') {
+            app.innerHTML = `
+              <h2>Sign In</h2>
+              <div id="err" style="color:red"></div>
+              <label for="si-email">Email</label><input type="email" id="si-email" />
+              <label for="si-pwd">Password</label><input type="password" id="si-pwd" />
+              <button id="si-btn">Sign In</button>
+              <a href="#" id="go-signup">Create Account</a>
+            `;
+            document.getElementById('si-btn').onclick = () => {
+              window.__extLog.triedSignIn = true;
+              document.getElementById('err').innerText = 'Account not found for this email.';
+            };
+            document.getElementById('go-signup').onclick = (e) => { e.preventDefault(); stage = 'signup'; render(); };
+          } else if (stage === 'signup') {
+            app.innerHTML = `
+              <h2>Create Account</h2>
+              <label for="su-email">Email</label><input type="email" id="su-email" />
+              <label for="su-pwd">Password</label><input type="password" id="su-pwd" />
+              <label for="su-pwd2">Confirm Password</label><input type="password" id="su-pwd2" />
+              <label><input type="checkbox" id="su-agree"> I agree to Terms & Privacy</label>
+              <button id="su-btn">Create Account</button>
+            `;
+            document.getElementById('su-btn').onclick = () => {
+              window.__extLog.signupEmail = document.getElementById('su-email').value;
+              window.__extLog.signupPwdMatch = document.getElementById('su-pwd').value === document.getElementById('su-pwd2').value;
+              window.__extLog.signupAgreed = document.getElementById('su-agree').checked;
+              stage = 'form1';
+              render();
+            };
+          } else if (stage === 'form1') {
+            app.innerHTML = `
+              <h2>Application Step 1</h2>
+              <form id="f1">
+                <label for="f-name">Full Name</label><input type="text" id="f-name" />
+                <label for="f-country">Country</label>
+                <select id="f-country"><option value="">Select</option><option value="USA">USA</option><option value="India">India</option></select>
+                <label for="f-resume">Upload Resume</label><input type="file" id="f-resume" />
+                <button type="button" id="next-btn">Save and Continue</button>
+              </form>
+            `;
+            document.getElementById('next-btn').onclick = () => {
+              const fileInp = document.getElementById('f-resume');
+              window.__extLog.fullName = document.getElementById('f-name').value;
+              window.__extLog.country = document.getElementById('f-country').value;
+              window.__extLog.resumeFile = fileInp.files.length > 0 ? fileInp.files[0].name : null;
+              stage = 'form2';
+              render();
+            };
+          } else if (stage === 'form2') {
+            app.innerHTML = `
+              <h2>Application Step 2</h2>
+              <form id="f2">
+                <p>Will you require visa sponsorship now or in the future?</p>
+                <label><input type="radio" name="spons" value="Yes"> Yes</label>
+                <label><input type="radio" name="spons" value="No"> No</label>
+                <button type="button" id="sub-btn">Submit Application</button>
+              </form>
+            `;
+            document.getElementById('sub-btn').onclick = () => {
+              const r = document.querySelector('input[name="spons"]:checked');
+              window.__extLog.sponsorship = r ? r.value : null;
+              app.innerHTML = '<h1>Thank you for applying! Your application has been submitted.</h1>';
+            };
+          }
+        }
+        render();
+      </script>
+    </body>
+    </html>
+    """
+
+    captcha_html = """
+    <!DOCTYPE html>
+    <html><body>
+      <h2>Verify you are human</h2>
+      <div class="g-recaptcha" style="width:300px;height:80px;">reCAPTCHA</div>
+    </body></html>
+    """
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+
+        p1 = await browser.new_page()
+        await p1.set_content(external_ats_html)
+        st1, notes1 = await solver.solve(p1)
+        log1 = await p1.evaluate("() => window.__extLog")
+        print("External ATS status:", st1, notes1, log1)
+        assert st1 == "APPLIED", f"Expected APPLIED, got {st1}: {notes1}"
+        assert log1["triedSignIn"] is True
+        assert log1["signupEmail"] == "mansiawasthi1004@gmail.com"
+        assert log1["signupPwdMatch"] is True
+        assert log1["signupAgreed"] is True
+        assert log1["fullName"] == "Mansi Awasthi"
+        assert log1["country"] == "India"
+        assert log1["resumeFile"] == "auto_resume.pdf"
+        assert log1["sponsorship"] == "No"
+
+        p2 = await browser.new_page()
+        await p2.set_content(captcha_html)
+        st2, notes2 = await solver.solve(p2)
+        print("CAPTCHA gate status:", st2, notes2)
+        assert st2 == "SKIPPED_EXTERNAL" and ("CAPTCHA" in notes2 or "verification" in notes2.lower())
+
+        await browser.close()
+    print("✅ All External Portal tests passed!")
+
+
+async def test_search_pagination_and_card_matching():
+    print("Running Search URL, Pagination & Card Badge tests...")
+    settings = build_test_settings()
+    agent = NaukriAutoAgent(settings=settings)
+
+    urls = agent.build_search_urls()
+    assert len(urls) == 8
+    assert "experience=2" in urls[0], f"Expected experience=2 for 2.5 yrs, got {urls[0]}"
+    p1 = agent.build_paginated_url("https://www.naukri.com/software-engineer-jobs-in-bengaluru?experience=2&freshness=7", 1)
+    p2 = agent.build_paginated_url("https://www.naukri.com/software-engineer-jobs-in-bengaluru?experience=2&freshness=7", 2)
+    p3 = agent.build_paginated_url("https://www.naukri.com/software-engineer-jobs-in-bengaluru", 3)
+    assert p1.endswith("bengaluru?experience=2&freshness=7")
+    assert p2 == "https://www.naukri.com/software-engineer-jobs-in-bengaluru-2?experience=2&freshness=7"
+    assert p3 == "https://www.naukri.com/software-engineer-jobs-in-bengaluru-3"
+
+    cards_html = """
+    <html><body>
+      <div class="srp-jobtuple-wrapper" id="c1">
+        <a class="title" href="/job-1">Applied AI Engineer</a>
+        <a class="comp-name">Applied Materials</a>
+      </div>
+      <div class="srp-jobtuple-wrapper" id="c2">
+        <a class="title" href="/job-2">Backend Engineer</a>
+        <span class="applied">Applied</span>
+      </div>
+    </body></html>
+    """
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(cards_html)
+        assert await agent._card_is_already_applied(page.locator("#c1")) is False, "Job title 'Applied AI Engineer' must not false-match!"
+        assert await agent._card_is_already_applied(page.locator("#c2")) is True, "Real Applied badge must match!"
+        await browser.close()
+    print("✅ Search URL, Pagination & Card Badge tests passed!")
+
+
 if __name__ == "__main__":
     test_qa_engine()
     asyncio.run(test_playwright_chatbot_and_form())
+    asyncio.run(test_external_portal_solver())
+    asyncio.run(test_search_pagination_and_card_matching())

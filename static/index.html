@@ -102,6 +102,16 @@
             <label for="resume_text">Paste Full Resume Text (Used to auto-match jobs & answer screening questions)</label>
             <textarea id="resume_text" name="resume_text" rows="5" placeholder="Paste your complete resume here (experience, technical skills, projects, summary)..."></textarea>
           </div>
+          <div class="form-row" style="margin-top:10px;align-items:flex-end;">
+            <div class="form-group">
+              <label for="resume_file_path">Resume File Path for External Portals (auto-generated PDF if left blank)</label>
+              <input type="text" id="resume_file_path" name="resume_file_path" placeholder="/path/to/resume.pdf (optional)">
+            </div>
+            <div class="form-group">
+              <label for="resume_file_upload">Or Upload PDF / DOCX</label>
+              <input type="file" id="resume_file_upload" accept=".pdf,.doc,.docx">
+            </div>
+          </div>
           <div class="form-actions">
             <button type="button" id="btn-parse-resume" class="btn btn-outline">⚡ Auto-Extract Skills & Keywords</button>
           </div>
@@ -155,8 +165,12 @@
               <input type="text" id="full_name" name="full_name">
             </div>
             <div class="form-group">
-              <label for="email">Email Address</label>
+              <label for="email">Email Address (also used for External Signup/Login)</label>
               <input type="email" id="email" name="email" placeholder="you@example.com">
+            </div>
+            <div class="form-group">
+              <label for="portal_password">External Portal Password (for Sign In / Sign Up)</label>
+              <input type="password" id="portal_password" name="portal_password" placeholder="Shared password for external sites" autocomplete="new-password">
             </div>
           </div>
           <div class="form-row">
@@ -217,7 +231,7 @@
           <div class="form-row checkboxes">
             <label class="checkbox-label">
               <input type="checkbox" id="skip_external_redirects" name="skip_external_redirects">
-              <span>Skip external company website redirects (Recommended)</span>
+              <span>Skip external company website redirects (Uncheck to auto-apply on external sites)</span>
             </label>
             <label class="checkbox-label">
               <input type="checkbox" id="headless" name="headless">

@@ -23,15 +23,18 @@ def init_db():
     conn.commit()
     conn.close()
 
-def is_job_applied(job_id: str) -> bool:
+def get_job_status(job_id: str) -> Optional[str]:
     if not job_id:
-        return False
+        return None
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM applications WHERE job_id = ?", (job_id,))
+    cursor.execute("SELECT status FROM applications WHERE job_id = ?", (job_id,))
     row = cursor.fetchone()
     conn.close()
-    return row is not None
+    return row[0] if row else None
+
+def is_job_applied(job_id: str) -> bool:
+    return get_job_status(job_id) is not None
 
 def record_application(job_id: str, title: str, company: str, location: str, url: str, status: str, notes: str = ""):
     if not job_id:

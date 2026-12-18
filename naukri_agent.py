@@ -8,7 +8,8 @@ from typing import List, Dict, Any, Optional, Callable, Tuple
 from playwright.async_api import async_playwright, BrowserContext, Page, Frame, Locator
 
 from config import AppSettings, load_settings
-from db import is_job_applied, record_application
+from db import get_job_status, is_job_applied, record_application
+from external_portal import ExternalPortalSolver
 from qa_engine import QuestionAnswerer
 
 DATA_DIR = Path(__file__).parent / "user_data_dir"
@@ -129,15 +130,19 @@ class NaukriAutoAgent:
         keywords = cfg.keywords if cfg.keywords else ["Software Engineer"]
         locations = cfg.locations if cfg.locations else ["Bengaluru"]
 
+        # Match Naukri search experience closer to candidate's actual experience (bounded by min..max)
+        profile_exp = int(round(float(getattr(self.settings.profile, "total_experience_years", 0) or 0)))
+        min_exp = cfg.min_experience if cfg.min_experience is not None else 0
+        max_exp = cfg.max_experience if cfg.max_experience is not None else 5
+        search_exp = max(min_exp, min(profile_exp, max_exp))
+
         for kw in keywords:
             kw_slug = re.sub(r'[^a-zA-Z0-9]+', '-', kw.strip().lower()).strip('-')
             for loc in locations:
                 loc_slug = re.sub(r'[^a-zA-Z0-9]+', '-', loc.strip().lower()).strip('-')
                 url = f"https://www.naukri.com/{kw_slug}-jobs-in-{loc_slug}"
 
-                params = []
-                if cfg.min_experience is not None or cfg.max_experience is not None:
-                    params.append(f"experience={cfg.max_experience}")
+                params = [f"experience={search_exp}"]
                 if cfg.freshness_days:
                     params.append(f"freshness={cfg.freshness_days}")
                 if cfg.min_salary_lpa:
@@ -148,8 +153,38 @@ class NaukriAutoAgent:
                 urls.append(url)
         return urls
 
+    @staticmethod
+    def build_paginated_url(base_url: str, page_num: int) -> str:
+        """Builds Naukri page N URL (page 1 = base_url, page 2+ appends '-N' before '?')."""
+        if page_num <= 1:
+            return base_url
+        if "?" in base_url:
+            path_part, query_part = base_url.split("?", 1)
+            return f"{path_part}-{page_num}?{query_part}"
+        return f"{base_url}-{page_num}"
+
+    async def _card_is_already_applied(self, card: Locator) -> bool:
+        """Checks whether a Naukri search card actually shows an 'Applied' status badge (avoids matching job titles like 'Applied AI')."""
+        try:
+            return bool(await card.evaluate("""(el) => {
+                const badgeSelectors = [
+                    'span.applied', '.applied-job', '.applied-badge',
+                    '[class*="applied" i]:not(a.title):not(.title)',
+                    'div[class*="tuple-footer"] span', 'div[class*="job-post-day"]'
+                ];
+                for (const sel of badgeSelectors) {
+                    for (const node of el.querySelectorAll(sel)) {
+                        const t = (node.innerText || '').trim().toLowerCase();
+                        if (t === 'applied' || t === 'already applied') return true;
+                    }
+                }
+                return false;
+            }"""))
+        except Exception:
+            return False
+
     async def run(self) -> Dict[str, Any]:
-        """Main automation execution loop."""
+        """Main automation execution loop with round-robin search pagination."""
         self.is_running = True
         self.should_stop = False
         self.qa = QuestionAnswerer(self.settings.profile, self.settings.search)
@@ -219,84 +254,127 @@ class NaukriAutoAgent:
 
             applied_count = 0
             max_apps = self.settings.agent.max_applications_per_run
+            max_pages_per_target = 10
+            exhausted_targets = set()
+            prev_page_ids: Dict[str, tuple] = {}
+            seen_in_run = set()
 
-            for search_url in search_urls:
+            for page_num in range(1, max_pages_per_target + 1):
                 if self.should_stop or applied_count >= max_apps:
                     break
+                if len(exhausted_targets) >= len(search_urls):
+                    break
 
-                self.log(f"Opening search page: {search_url}", "INFO")
-                try:
-                    await page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
-                    await asyncio.sleep(3)
-                except Exception as e:
-                    self.log(f"Failed to load search URL {search_url}: {e}", "WARNING")
-                    continue
-
-                job_cards = await page.locator("div.cust-job-tuple, article.jobTuple, div.srp-jobtuple-wrapper").all()
-                self.log(f"Found {len(job_cards)} job listing cards on current page.", "INFO")
-
-                for idx, card in enumerate(job_cards):
+                for base_url in search_urls:
                     if self.should_stop or applied_count >= max_apps:
                         break
+                    if base_url in exhausted_targets:
+                        continue
 
+                    paged_url = self.build_paginated_url(base_url, page_num)
+                    self.log(f"Opening search page {page_num}: {paged_url}", "INFO")
                     try:
-                        title_elem = card.locator("a.title, a.job-title, .title")
-                        if await title_elem.count() == 0:
-                            continue
+                        await page.goto(paged_url, wait_until="domcontentloaded", timeout=45000)
+                        try:
+                            await page.locator("div.cust-job-tuple, article.jobTuple, div.srp-jobtuple-wrapper").first.wait_for(state="visible", timeout=10000)
+                        except Exception:
+                            await page.evaluate("window.scrollTo(0, document.body.scrollHeight / 2)")
+                            await asyncio.sleep(2)
+                    except Exception as e:
+                        self.log(f"Failed to load search URL {paged_url}: {e}", "WARNING")
+                        continue
 
-                        title = (await title_elem.first.text_content() or "Unknown Title").strip()
-                        url = await title_elem.first.get_attribute("href") or ""
+                    job_cards = await page.locator("div.cust-job-tuple, article.jobTuple, div.srp-jobtuple-wrapper").all()
+                    if not job_cards:
+                        job_cards = await page.locator("[data-job-id]").all()
 
-                        company_elem = card.locator("a.comp-name, a.company-name, .subTitle")
-                        company = (await company_elem.first.text_content() if await company_elem.count() > 0 else "Unknown Company").strip()
+                    self.log(f"Found {len(job_cards)} job listing cards on page {page_num}.", "INFO")
+                    if not job_cards:
+                        exhausted_targets.add(base_url)
+                        continue
 
-                        loc_elem = card.locator("span.locWdth, span.location, .loc")
-                        location = (await loc_elem.first.text_content() if await loc_elem.count() > 0 else "India").strip()
+                    current_page_ids = []
+                    for idx, card in enumerate(job_cards):
+                        if self.should_stop or applied_count >= max_apps:
+                            break
 
-                        job_id_match = re.search(r'(\d{10,14})', url) or re.search(r'job-listings-.*?-(\d+)', url)
-                        job_id = job_id_match.group(1) if job_id_match else f"{hash(url)}"
+                        try:
+                            title_elem = card.locator("a.title, a.job-title, .title")
+                            if await title_elem.count() == 0:
+                                continue
 
-                        if is_job_applied(job_id):
-                            self.log(f"Skipping already applied job: '{title}' @ {company}", "DEBUG")
-                            stats["skipped_applied"] += 1
-                            continue
+                            title = (await title_elem.first.text_content() or "Unknown Title").strip()
+                            url = await title_elem.first.get_attribute("href") or ""
+                            if url.startswith("/"):
+                                url = f"https://www.naukri.com{url}"
 
-                        card_text = await card.text_content() or ""
-                        if "Applied" in card_text:
-                            self.log(f"Card status indicates already applied: '{title}' @ {company}", "DEBUG")
-                            record_application(job_id, title, company, location, url, "ALREADY_APPLIED", "Already applied on site")
-                            stats["skipped_applied"] += 1
-                            continue
+                            company_elem = card.locator("a.comp-name, a.company-name, .subTitle")
+                            company = (await company_elem.first.text_content() if await company_elem.count() > 0 else "Unknown Company").strip()
 
-                        stats["total_processed"] += 1
-                        self.log(f"[{applied_count + 1}/{max_apps}] Processing job: '{title}' at '{company}' ({location})", "INFO")
+                            loc_elem = card.locator("span.locWdth, span.location, .loc")
+                            location = (await loc_elem.first.text_content() if await loc_elem.count() > 0 else "India").strip()
 
-                        result_status, notes = await self.process_job_application(context, page, card, url)
-                        record_application(job_id, title, company, location, url, result_status, notes)
+                            attr_job_id = await card.get_attribute("data-job-id")
+                            job_id_match = re.search(r'(\d{10,14})', url) or re.search(r'job-listings-.*?-(\d+)', url)
+                            job_id = (attr_job_id or (job_id_match.group(1) if job_id_match else f"{hash(url)}")).strip()
+                            current_page_ids.append(job_id)
 
-                        if result_status == "APPLIED":
-                            applied_count += 1
-                            stats["applied"] += 1
-                            self.log(f"✅ Successfully applied for '{title}' @ {company}! ({notes})", "SUCCESS")
-                        elif result_status == "ALREADY_APPLIED":
-                            stats["skipped_applied"] += 1
-                            self.log(f"⏭️ Already applied to '{title}' @ {company}", "INFO")
-                        elif result_status == "SKIPPED_EXTERNAL":
-                            stats["skipped_external"] += 1
-                            self.log(f"⏭️ Skipped external career portal job: '{title}'", "INFO")
-                        elif result_status == "SKIPPED_QUESTION":
-                            stats["skipped_question"] += 1
-                            self.log(f"⚠️ Skipped job due to unhandled questionnaire: '{title}' ({notes})", "WARNING")
-                        else:
+                            if job_id in seen_in_run:
+                                continue
+                            seen_in_run.add(job_id)
+
+                            prev_status = get_job_status(job_id)
+                            if prev_status in ("APPLIED", "ALREADY_APPLIED"):
+                                self.log(f"Skipping already applied job: '{title}' @ {company}", "DEBUG")
+                                stats["skipped_applied"] += 1
+                                continue
+                            if prev_status == "SKIPPED_EXTERNAL" and self.settings.agent.skip_external_redirects:
+                                self.log(f"Skipping previously marked external job: '{title}' @ {company}", "DEBUG")
+                                stats["skipped_external"] += 1
+                                continue
+
+                            if await self._card_is_already_applied(card):
+                                self.log(f"Card status indicates already applied: '{title}' @ {company}", "DEBUG")
+                                record_application(job_id, title, company, location, url, "ALREADY_APPLIED", "Already applied on site")
+                                stats["skipped_applied"] += 1
+                                continue
+
+                            stats["total_processed"] += 1
+                            self.log(f"[{applied_count + 1}/{max_apps}] Processing job: '{title}' at '{company}' ({location})", "INFO")
+
+                            result_status, notes = await self.process_job_application(context, page, card, url)
+                            record_application(job_id, title, company, location, url, result_status, notes)
+
+                            if result_status == "APPLIED":
+                                applied_count += 1
+                                stats["applied"] += 1
+                                self.log(f"✅ Successfully applied for '{title}' @ {company}! ({notes})", "SUCCESS")
+                            elif result_status == "ALREADY_APPLIED":
+                                stats["skipped_applied"] += 1
+                                self.log(f"⏭️ Already applied to '{title}' @ {company}", "INFO")
+                            elif result_status == "SKIPPED_EXTERNAL":
+                                stats["skipped_external"] += 1
+                                self.log(f"⏭️ Skipped external career portal job: '{title}' ({notes})", "INFO")
+                            elif result_status == "SKIPPED_QUESTION":
+                                stats["skipped_question"] += 1
+                                self.log(f"⚠️ Skipped job due to unhandled questionnaire: '{title}' ({notes})", "WARNING")
+                            else:
+                                stats["failed"] += 1
+                                self.log(f"❌ Failed to apply for '{title}': {notes}", "WARNING")
+
+                            delay = random.uniform(self.settings.agent.min_delay_seconds, self.settings.agent.max_delay_seconds)
+                            await asyncio.sleep(delay)
+
+                        except Exception as err:
+                            self.log(f"Error processing job card #{idx+1}: {err}", "ERROR")
                             stats["failed"] += 1
-                            self.log(f"❌ Failed to apply for '{title}': {notes}", "WARNING")
 
-                        delay = random.uniform(self.settings.agent.min_delay_seconds, self.settings.agent.max_delay_seconds)
-                        await asyncio.sleep(delay)
-
-                    except Exception as err:
-                        self.log(f"Error processing job card #{idx+1}: {err}", "ERROR")
-                        stats["failed"] += 1
+                    # Detect if Naukri looped/redirected back to same results on page N
+                    page_sig = tuple(current_page_ids)
+                    if page_sig and prev_page_ids.get(base_url) == page_sig:
+                        exhausted_targets.add(base_url)
+                    elif page_sig:
+                        prev_page_ids[base_url] = page_sig
 
             await context.close()
 
@@ -375,7 +453,10 @@ class NaukriAutoAgent:
         context.on("page", handle_popup)
         try:
             await self.goto_with_retry(job_page, job_url, retries=3, timeout=30000)
-            await asyncio.sleep(2)
+            try:
+                await job_page.locator("button#apply-button, button.apply-button, button#company-site-button, button:has-text('Apply'), a:has-text('Apply on company site')").first.wait_for(state="visible", timeout=7000)
+            except Exception:
+                await asyncio.sleep(2)
 
             apply_btn, btn_text = await self._find_primary_apply_button(job_page)
             if not apply_btn:
@@ -401,9 +482,19 @@ class NaukriAutoAgent:
             if popup_page:
                 self.log("Detected new popup window for application questionnaire!", "INFO")
                 try:
-                    await popup_page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    await popup_page.wait_for_load_state("domcontentloaded", timeout=12000)
                 except Exception:
                     pass
+                await asyncio.sleep(1.5)
+
+            target_url_lower = (target_page.url or "").lower()
+            is_external_domain = bool(target_url_lower and "naukri.com" not in target_url_lower and not target_url_lower.startswith("about:"))
+            if "company site" in btn_lower or is_external_domain:
+                if self.settings.agent.skip_external_redirects:
+                    return "SKIPPED_EXTERNAL", f"Redirects to external site ({target_page.url[:60]})"
+                self.log(f"Navigating external career portal: {target_page.url}", "INFO")
+                solver = ExternalPortalSolver(self.qa, self.settings, log_callback=self.log)
+                return await solver.solve(target_page)
 
             return await self.solve_questionnaire_on_page(target_page, is_popup=is_popup)
 
@@ -693,7 +784,8 @@ class NaukriAutoAgent:
                     nums = re.findall(r"\d+(?:\.\d+)?", ans)
                     ans = nums[0] if nums else str(int(self.settings.profile.total_experience_years))
 
-                self.log(f"Answering written question '{q_text[:70]}' -> '{ans[:60]}'", "DEBUG")
+                masked_ans = "***" if input_type == "password" or "password" in q_text.lower() else ans[:60]
+                self.log(f"Answering written question '{q_text[:70]}' -> '{masked_ans}'", "DEBUG")
                 if is_ce:
                     await inp.click()
                     await inp.evaluate("el => { el.innerText = ''; }")

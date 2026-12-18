@@ -28,7 +28,19 @@ SKILL_SYNONYMS: Dict[str, List[str]] = {
     "git": ["git", "gitlab", "github", "version control"],
     "aws": ["aws", "amazon web services", "alb", "ec2", "s3", "lambda", "localstack"],
     "react": ["react", "reactjs", "react.js"],
+    "angular": ["angular", "angularjs"],
+    "vue": ["vue", "vuejs", "vue.js"],
+    "next.js": ["next.js", "nextjs"],
     "node": ["node", "nodejs", "node.js", "express"],
+    "go": ["golang", "go"],
+    "rust": ["rust"],
+    "ruby": ["ruby", "rails", "ruby on rails"],
+    "php": ["php", "laravel"],
+    "azure": ["azure"],
+    "gcp": ["gcp", "google cloud"],
+    "terraform": ["terraform", "iac"],
+    "redis": ["redis"],
+    "graphql": ["graphql"],
     "dsa": ["dsa", "data structures", "algorithms", "problem solving", "leetcode", "geeksforgeeks"],
     "oop": ["oop", "oops", "object oriented", "object-oriented"],
     "security": ["sast", "dast", "jwt", "oauth", "oauth 2.0", "api security", "spring security", "authentication", "authorization"],
@@ -122,6 +134,11 @@ class ResumeKnowledge:
         self.institution = self._extract_institution()
         self.skills = self._extract_skills()
         self.experience_spans = self._extract_experience_spans()
+        self.total_span_years = (
+            round(sum(s["months"] for s in self.experience_spans) / 12.0, 1)
+            if self.experience_spans
+            else None
+        )
         self.current_company, self.current_role = self._extract_current_role()
         self.summary_pitch = self._build_summary_pitch()
 
@@ -326,11 +343,11 @@ class ResumeKnowledge:
                 total_months += span["months"]
         if total_months > 0:
             est = round(total_months / 12.0, 1)
-            # Clamp to reasonable range [1.0, total_exp_years]
             est = min(max(est, 1.0), max(total_exp_years, 1.0))
             return int(est) if est.is_integer() else est
-        # Mentioned in skills/projects but not explicitly in a dated work block -> conservative positive
-        return min(1.0, max(total_exp_years, 1.0))
+        # Mentioned in skills/projects -> use overall resume span (or profile total) instead of low 1.0
+        fallback = self.total_span_years if self.total_span_years is not None else total_exp_years
+        return min(max(fallback, 1.0), max(total_exp_years, 1.0))
 
     def overlap_score(self, text: str) -> float:
         """Computes semantic/token overlap between an option or snippet and the resume."""
@@ -427,6 +444,10 @@ class QuestionAnswerer:
         cur_loc = (getattr(self.profile, "current_location", "") or "Bengaluru").strip()
         relocate = bool(getattr(self.profile, "willing_to_relocate", True))
 
+        # 0. Password / Auth fields
+        if "password" in q or "passcode" in q or "password" in field_hint.lower():
+            return (getattr(self.profile, "portal_password", "") or "").strip()
+
         # 1. Contact & Identity (Profile -> Resume -> Generic)
         if any(k in q for k in ("full name", "your name", "candidate name", "first name")) and "company" not in q:
             name = (getattr(self.profile, "full_name", "") or "").strip()
@@ -499,6 +520,27 @@ class QuestionAnswerer:
             return cur_loc
         if any(k in q for k in ("current location", "current city", "residing", "based out of", "where are you located", "city", "location", "address")):
             return cur_loc
+        if any(k in q for k in ("country", "nationality")):
+            return "India"
+        if "state" in q and "statement" not in q:
+            city_state = {
+                "chennai": "Tamil Nadu", "bengaluru": "Karnataka", "bangalore": "Karnataka",
+                "hyderabad": "Telangana", "pune": "Maharashtra", "mumbai": "Maharashtra",
+                "delhi": "Delhi", "noida": "Uttar Pradesh", "gurgaon": "Haryana", "gurugram": "Haryana",
+            }
+            return city_state.get(cur_loc.lower(), "Karnataka")
+        if any(k in q for k in ("postal", "zip", "pincode", "pin code")):
+            return "600001" if cur_loc.lower() == "chennai" else "560001"
+        if any(k in q for k in ("hear about", "referral source", "how did you find", "source")):
+            return "Naukri"
+
+        # 4b. External ATS Work Authorization / Sponsorship / Prior Employment traps
+        if "sponsorship" in q or "h1b" in q:
+            return "No"
+        if any(k in q for k in ("authorized to work", "legally authorized", "eligible to work", "work authorization", "right to work")):
+            return "Yes"
+        if any(k in q for k in ("previously worked", "former employee", "worked for", "employed by us", "relative working", "family member")):
+            return "No"
 
         # 5. Yes/No style written questions (check before generic skill extraction!)
         is_yn_question = bool(re.match(
@@ -530,21 +572,21 @@ class QuestionAnswerer:
                 return "8" if has_it else "6"
             return "4" if has_it else "3"
 
-        if any(k in q for k in ("experience", "exp", "years", "months", "how long", "duration")):
+        fallback_exp = self.resume.total_span_years if self.resume.total_span_years is not None else total_exp
+
+        if any(k in q for k in ("experience", "exp", "years", "yrs", "yr", "months", "how long", "duration", "worked with", "hands on", "hands-on")):
+            is_total_exp = any(k in q for k in ("total experience", "overall experience", "total years", "total exp", "overall exp"))
             asked_skill = self._extract_asked_skill(q)
-            if asked_skill and not any(k in q for k in ("total experience", "overall experience", "total years")):
+            if asked_skill and not is_total_exp:
                 skill_yrs = self.resume.estimate_skill_years(asked_skill, total_exp)
-                if skill_yrs is not None:
-                    if "month" in q and "year" not in q:
-                        return str(int(skill_yrs * 12))
-                    return self._format_num(skill_yrs)
-                # Skill not in resume -> check if numeric field requires a number
-                if "number" in field_hint.lower():
-                    return "0"
-                return "0"
+                exp_val = skill_yrs if skill_yrs is not None else fallback_exp
+                if "month" in q and "year" not in q:
+                    return str(int(exp_val * 12))
+                return self._format_num(exp_val)
+            chosen_exp = total_exp if is_total_exp else fallback_exp
             if "month" in q and "year" not in q:
-                return str(int(total_exp * 12))
-            return self._format_num(total_exp)
+                return str(int(chosen_exp * 12))
+            return self._format_num(chosen_exp)
 
         # 7. Education / Qualification / College / Graduation Year / CGPA (Resume -> Generic)
         if any(k in q for k in ("qualification", "degree", "education", "highest degree")):
@@ -582,7 +624,7 @@ class QuestionAnswerer:
 
         # 11. Generic fallback when question is unrecognized
         if "number" in field_hint.lower():
-            return self._format_num(total_exp)
+            return self._format_num(fallback_exp)
         # Check if any words in the question strongly match a resume skill
         asked_skill = self._extract_asked_skill(q)
         if asked_skill and self.resume.has_skill(asked_skill):
@@ -630,7 +672,7 @@ class QuestionAnswerer:
             target_exp = total_exp
             if asked_skill and not any(k in q for k in ("total", "overall")):
                 est = self.resume.estimate_skill_years(asked_skill, total_exp)
-                target_exp = est if est is not None else 0.0
+                target_exp = est if est is not None else (self.resume.total_span_years or total_exp)
             if "fresher" in opt_l and target_exp <= 1.0:
                 score += 15.0
             elif len(nums) >= 2:
@@ -688,14 +730,24 @@ class QuestionAnswerer:
             if relocate and opt_l in ("yes", "open to relocate", "willing to relocate", "flexible", "any"):
                 score += 25.0
 
+        elif any(k in q for k in ("country", "nationality")):
+            if "india" in opt_l:
+                score += 35.0
+        elif any(k in q for k in ("hear about", "source", "how did you find")):
+            if any(k in opt_l for k in ("naukri", "job board", "online", "portal", "career site")):
+                score += 28.0
+        elif any(k in q for k in ("gender", "veteran", "ethnicity", "race", "disability", "self-identify", "self identify")):
+            if any(k in opt_l for k in ("prefer not", "decline", "don't wish", "do not wish", "not applicable", "no disability", "not a protected")):
+                score += 25.0
+
         # B. Resume semantic & degree/skill matching
         resume_score = self.resume.overlap_score(opt_clean)
         score += resume_score * 3.0
 
         # C. Generic positive / affirmative preference
-        if any(k in q for k in ("backlog", "arrear", "criminal", "gap", "disability", "restriction")):
+        if any(k in q for k in ("backlog", "arrear", "criminal", "gap", "disability", "restriction", "sponsorship", "h1b", "former employee", "previously worked", "relative")):
             if self._is_negative_option(opt_clean):
-                score += 20.0
+                score += 22.0
         else:
             if opt_l in ("yes", "yes,", "agree", "i agree", "accept", "confirm", "true"):
                 score += 18.0
